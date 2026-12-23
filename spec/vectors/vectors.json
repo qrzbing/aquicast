@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "binaryHeaders": [
+    {
+      "name": "config_h264_stream1",
+      "type": 1,
+      "flags": 0,
+      "streamId": 1,
+      "seq": 0,
+      "layoutEpoch": 0,
+      "encLatUs": 0,
+      "ptsUs": 0,
+      "hex": "010000010000000000000000000000000000000000000000"
+    },
+    {
+      "name": "keyframe_discontinuity_inline_config",
+      "type": 2,
+      "flags": 3,
+      "streamId": 1,
+      "seq": 42,
+      "layoutEpoch": 3,
+      "encLatUs": 15800,
+      "ptsUs": 1234567890123,
+      "hex": "020300010000002a0000000300003db80000011f71fb04cb"
+    },
+    {
+      "name": "delta_frame_high_pts_and_stream",
+      "type": 3,
+      "flags": 0,
+      "streamId": 258,
+      "seq": 100000,
+      "layoutEpoch": 9,
+      "encLatUs": 19250,
+      "ptsUs": 9007199254740991,
+      "hex": "03000102000186a00000000900004b32001fffffffffffff"
+    }
+  ],
+  "uvInset": [
+    {
+      "name": "atlas_2x2_top_left",
+      "texW": 2560,
+      "texH": 1440,
+      "x": 0,
+      "y": 0,
+      "w": 1248,
+      "h": 688,
+      "u0": 0.0001953125,
+      "v0": 0.00034722222222222224,
+      "u1": 0.4873046875,
+      "v1": 0.4774305555555556
+    },
+    {
+      "name": "atlas_2x2_bottom_right",
+      "texW": 2560,
+      "texH": 1440,
+      "x": 1312,
+      "y": 752,
+      "w": 1248,
+      "h": 688,
+      "u0": 0.5126953125,
+      "v0": 0.5225694444444444,
+      "u1": 0.9998046875,
+      "v1": 0.9996527777777778
+    },
+    {
+      "name": "single_window_1080p",
+      "texW": 1920,
+      "texH": 1080,
+      "x": 0,
+      "y": 0,
+      "w": 1920,
+      "h": 1080,
+      "u0": 0.00026041666666666666,
+      "v0": 0.000462962962962963,
+      "u1": 0.9997395833333333,
+      "v1": 0.999537037037037
+    }
+  ],
+  "originChecks": [
+    {"origin": null, "host": "127.0.0.1:18765", "allowProxy": false, "allowed": true},
+    {"origin": "http://127.0.0.1:18765", "host": "127.0.0.1:18765", "allowProxy": false, "allowed": true},
+    {"origin": "http://127.0.0.1:19999", "host": "127.0.0.1:19999", "allowProxy": false, "allowed": true},
+    {"origin": "http://localhost:19999", "host": "localhost:19999", "allowProxy": false, "allowed": true},
+    {"origin": "http://127.0.0.1:18765", "host": "127.0.0.1:19999", "allowProxy": false, "allowed": false},
+    {"origin": "null", "host": "127.0.0.1:18765", "allowProxy": false, "allowed": false},
+    {"origin": "http://evil.com", "host": "127.0.0.1:18765", "allowProxy": false, "allowed": false},
+    {"origin": "https://pad.tailnet.ts.net", "host": "pad.tailnet.ts.net", "allowProxy": false, "allowed": false},
+    {"origin": "https://pad.tailnet.ts.net", "host": "pad.tailnet.ts.net", "allowProxy": true, "allowed": true},
+    {"origin": "http://pad.tailnet.ts.net", "host": "pad.tailnet.ts.net", "allowProxy": true, "allowed": false}
+  ],
+  "controlMessages": [
+    {"t": "client_hello", "v": 1, "auth": "0123456789abcdef0123456789abcdef", "profiles": ["atlas-hevc", "atlas-h264"], "maxStreams": 4, "maxTexSize": 4096, "maxFps": 60},
+    {"t": "server_hello", "v": 1, "profile": "atlas-h264", "emitter": "oronix", "features": ["ime", "clipboard", "resize", "multi-window"]},
+    {"t": "error", "code": 4001, "msg": "invalid_auth"},
+    {"t": "layout", "epoch": 1, "gutter": 64, "streams": [{"id": 1, "codec": "avc1.640033", "w": 2560, "h": 1440, "fps": 60}], "tiles": [{"winId": 1, "streamId": 1, "x": 0, "y": 0, "w": 1248, "h": 1440, "lw": 1248, "lh": 1440, "scale": 1.0, "title": "foot", "appId": "foot", "parentWinId": 0, "focused": true, "imeActive": false}]},
+    {"t": "win_meta", "winId": 1, "title": "nvim", "imeActive": true},
+    {"t": "win_ctrl", "winId": 1, "op": "resize", "w": 1200, "h": 800, "scale": 1.0},
+    {"t": "keyframe_req", "streamId": 1, "reason": "stall"},
+    {"t": "pointer", "winId": 1, "op": "down", "x": 320.5, "y": 140.0, "btn": 272, "src": "mouse", "ts": 12345},
+    {"t": "wheel", "winId": 1, "x": 320.0, "y": 140.0, "dx": 0.0, "dy": 15.0, "discrete": true, "ts": 12345},
+    {"t": "key", "winId": 1, "code": 30, "down": true, "mods": 0, "locked": 0, "ts": 12345},
+    {"t": "ime", "winId": 1, "commit": "你好", "preedit": "", "cursor": 0, "delBefore": 0, "delAfter": 0},
+    {"t": "clipboard", "text": "hello aquicast", "seq": 1},
+    {"t": "ping", "t0": 1710000000123},
+    {"t": "pong", "t0": 1710000000123, "serverUs": 987654321, "stats": {"submitted": 420, "encoded": 420, "dropped": 0, "encLatUs": 15800}}
+  ]
+}

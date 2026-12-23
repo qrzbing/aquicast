@@ -1,0 +1,220 @@
+# Aquicast v1 Wire Protocol Specification (Frozen)
+
+Version: `1` (`"v": 1`)  
+Status: **Frozen Baseline for M1 (Oronix P2-Lite + Web Client)**
+
+Aquicast v1 is a minimal, emitter-agnostic protocol for streaming individual application windows over a single WebSocket connection. It cleanly decouples **video streams** (`streamId`) from **logical windows** (`winId`) via atomic versioned **`layout`** snapshots, enabling both mobile single-encoder atlases (`atlas-h264`, `atlas-hevc`) and desktop per-window encoders (`per-window-hevc`, `per-window-av1`, `per-window-av1-444`, future `local-surface`) to share one receiver implementation and shader.
+
+---
+
+## 1. Transport, Security & Session Lifecycle
+
+1. **Bearer**: Single RFC 6455 WebSocket connection (`TCP_NODELAY = true`, `SO_SNDBUF <= 262144` on emitter).
+   - Default binding is `127.0.0.1` (port `18765`, ephemeral fallback if occupied), natively a browser `[SecureContext]` over USB `adb forward` and headset local loopback with zero TLS certificates.
+   - Remote wireless browsers use an HTTPS reverse proxy (e.g., Tailscale `*.ts.net`). Built-in self-signed TLS is out of scope for `v1.0`.
+2. **HTTP Endpoints (same origin)**:
+   - `GET /` → serves the self-contained Aquicast Web Client (`text/html; charset=utf-8`), with `Cache-Control: no-store` and `Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:;`.
+   - `GET /ws` → WebSocket upgrade endpoint.
+   - **No query tokens**: Tokens MUST NOT be passed in URL query strings (`?token=`). Browser launch URLs pass tokens in the URL fragment: `http://127.0.0.1:<port>/#token=<32-hex>`. The web client reads `location.hash`, strips it immediately via `history.replaceState`, and submits the token inside the first WebSocket JSON frame (`client_hello.auth`).
+3. **Origin & CSWSH Protection (HTTP Upgrade)**:
+   - Duplicate `Origin` headers MUST be rejected (`403`).
+   - Literal `"null"` `Origin` MUST be rejected (`403`).
+   - Absent `Origin` header is allowed (native/CLI clients; still requires `client_hello.auth`).
+   - Present `Origin` MUST strictly match the request `Host` header:
+     - Loopback mode (default): `Host` MUST be `127.0.0.1:<p>` or `localhost:<p>` (any valid port `<p>` in `1..65535`, supporting cross-port `adb forward`), and `Origin` MUST be `http://<same-host>` or `https://<same-host>`.
+     - Proxy/remote mode (explicit opt-in): `Origin` MUST match `https://<same-host>` (or exact `http://<loopback-host>`).
+4. **Authentication & Single Active Client**:
+   - Client MUST send `client_hello` within **3000 ms** of WebSocket open.
+   - Emitter verifies `auth` in constant time against the active 128-bit random hex token (`32` lowercase hex chars).
+   - Failure sends `error` and closes with WebSocket close code:
+     - `4001`: Auth failed / timeout
+     - `4002`: Protocol / version / profile mismatch
+     - `4003`: Session superseded by a newly authenticated client (single active client policy; preemption only AFTER the new client passes authentication)
+5. **WebSocket Framing Constraints**:
+   - Text frames (`opcode 0x1`, `FIN=1`) carry UTF-8 JSON control messages. Maximum payload: `65536` bytes (`262144` bytes for `clipboard`). Fragmented control frames (`FIN=0`) are rejected.
+   - Binary frames (`opcode 0x2`, `FIN=1`) carry video access units. Unknown JSON fields MUST be silently ignored for forward compatibility.
+
+---
+
+## 2. Binary Video Frame Format (24-Byte Big-Endian Header)
+
+Every binary WebSocket frame starts with a **24-byte naturally aligned big-endian header** (`struct.pack(">BBHIIIQ", ...)`), immediately followed by raw codec payload bytes (Annex-B NAL units for H.264/HEVC, OBU stream for AV1). B-frames MUST be disabled (`0` B-frames; decode order == presentation order).
+
+| Offset | Size | Type | Field | Semantics |
+| :---: | :---: | :---: | :--- | :--- |
+| `0` | `1` | `u8` | `type` | `0x01 = CONFIG` (SPS/PPS/VPS, `seq = 0`), `0x02 = KEY` (IDR), `0x03 = DELTA` (P-frame) |
+| `1` | `1` | `u8` | `flags` | Bitmask: `0x01 = DISCONTINUITY` (post-drop resync IDR), `0x02 = CONFIG_INLINE` (parameter sets prepended inside payload). Bits `2..7` reserved (`0`). |
+| `2` | `2` | `u16` | `streamId` | Stream identifier referenced by `layout.streams[].id` (`1..65535`). |
+| `4` | `4` | `u32` | `seq` | Per-stream monotonically increasing video frame sequence (`1, 2, 3, ...`; `0` for `CONFIG`). |
+| `8` | `4` | `u32` | `layoutEpoch` | `layout.epoch` active when this frame was composited (`0` for `CONFIG`). |
+| `12` | `4` | `u32` | `encLatUs` | Emitter-measured encode latency in microseconds (`encodeDoneMonoUs - submitMonoUs`, `0` if unavailable). |
+| `16` | `8` | `u64` | `ptsUs` | Monotonic presentation timestamp in microseconds. Passed to `EncodedVideoChunk.timestamp` and recovered from `VideoFrame.timestamp` to look up `layoutEpoch`. |
+
+### Backpressure, Idle 0 FPS & Fresh IDR Semantics
+
+- **Idle 0 FPS invariant**: When no window submits damage, the emitter emits **0 video frames** (`0 FPS / 0 kbps`).
+- **Late-join / Recovery**: Emitters MUST NOT replay stale cached IDR payloads (`FLAG_REPLAY` does not exist). Instead, emitters retain only `<128 B` `CONFIG` (SPS/PPS/VPS), request a sync frame on the encoder, and trigger **one** asynchronous fresh composite of the latest window buffers, emitting a 100% up-to-date `KEY` frame before returning immediately to `0 FPS`.
+- **Drop-to-Next-IDR**: Emitters MUST NOT block compositor/encoder loops on slow sockets. Under outbound queue overflow (e.g. `>8` video frames or `>2 MiB`), the emitter drops queued `DELTA` frames for that stream (preserving JSON and `CONFIG`), sets `waitingForKey = true`, requests a sync frame, and resumes sending at the next `KEY` frame with `FLAG_DISCONTINUITY (0x01)` set.
+
+---
+
+## 3. Control Plane: 14 Flat JSON Messages
+
+Every JSON text frame is an object with a string `"t"` discriminator.
+
+### 3.1 Handshake & Error (3)
+
+1. **`client_hello`** (Client → Emitter)
+   ```json
+   {
+     "t": "client_hello",
+     "v": 1,
+     "auth": "0123456789abcdef0123456789abcdef",
+     "profiles": ["atlas-hevc", "atlas-h264"],
+     "maxStreams": 4,
+     "maxTexSize": 4096,
+     "maxFps": 60
+   }
+   ```
+   - `profiles`: ordered preference list. Baseline mandatory profile: `"atlas-h264"`. Recognized profiles: `"atlas-h264"`, `"atlas-hevc"`, `"per-window-hevc"`, `"per-window-av1"`, `"per-window-av1-444"`, `"local-surface"` (reserved).
+
+2. **`server_hello`** (Emitter → Client)
+   ```json
+   {
+     "t": "server_hello",
+     "v": 1,
+     "profile": "atlas-h264",
+     "emitter": "oronix",
+     "features": ["ime", "clipboard", "resize", "multi-window"]
+   }
+   ```
+   - `profile`: single negotiated profile selected from `client_hello.profiles`.
+
+3. **`error`** (Bidirectional)
+   ```json
+   {"t": "error", "code": 4001, "msg": "invalid_auth"}
+   ```
+
+### 3.2 Atomic State & Layout (2)
+
+4. **`layout`** (Emitter → Client) — Atomic idempotent snapshot of all active streams and windows.
+   ```json
+   {
+     "t": "layout",
+     "epoch": 3,
+     "gutter": 64,
+     "streams": [
+       {"id": 1, "codec": "avc1.640033", "w": 2560, "h": 1440, "fps": 60}
+     ],
+     "tiles": [
+       {
+         "winId": 1,
+         "streamId": 1,
+         "x": 0, "y": 0, "w": 1248, "h": 1440,
+         "lw": 1248, "lh": 1440, "scale": 1.0,
+         "title": "foot", "appId": "foot",
+         "parentWinId": 0, "focused": true, "imeActive": false
+       }
+     ]
+   }
+   ```
+   - `streams[].codec`: RFC 6381 WebCodecs codec string (e.g. `"avc1.640033"`, `"hvc1.1.6.L123.B0"`, `"av01.0.08M.08"`, or reserved `"local-surface"`).
+   - `tiles[]`: `x, y, w, h` are pixel coordinates inside `streamId`'s encoded frame (origin top-left). `lw, lh` are window logical dimensions; `scale` is logical-to-physical scale factor (`scale120 / 120.0`).
+   - Streams or windows absent from the new `layout` are treated as closed; newly present ones are opened. Receivers retain the last 8 `layout` snapshots indexed by `epoch`.
+
+5. **`win_meta`** (Emitter → Client) — Lightweight metadata update that does NOT bump `layout.epoch`.
+   ```json
+   {"t": "win_meta", "winId": 1, "title": "nvim - main.c", "imeActive": true}
+   ```
+
+### 3.3 Window Control & Recovery (2)
+
+6. **`win_ctrl`** (Client → Emitter)
+   ```json
+   {"t": "win_ctrl", "winId": 1, "op": "resize", "w": 1200, "h": 800, "scale": 1.0}
+   {"t": "win_ctrl", "winId": 1, "op": "focus", "focused": true}
+   {"t": "win_ctrl", "winId": 1, "op": "close"}
+   ```
+   - `op`: `"resize"` | `"focus"` | `"close"`. Both ends debounce `"resize"` (`150–250 ms`).
+
+7. **`keyframe_req`** (Client → Emitter)
+   ```json
+   {"t": "keyframe_req", "streamId": 1, "reason": "stall"}
+   ```
+   - Rate-limited on emitter to `<= 1 / 250 ms` per stream. Triggers fresh sync frame + `nativeStreamResubmitLast()`.
+
+### 3.4 Per-Window Interaction (5)
+
+All input messages carry `winId` and **window-local logical coordinates `(x, y)`** in `[0..lw, 0..lh]`.
+
+8. **`pointer`** (Client → Emitter)
+   ```json
+   {"t": "pointer", "winId": 1, "op": "move", "x": 320.5, "y": 140.0, "btn": 0, "src": "mouse", "ts": 12345}
+   ```
+   - `op`: `"move"` | `"down"` | `"up"` | `"leave"` | `"rel"` | `"touch_down"` | `"touch_move"` | `"touch_up"`.
+   - `btn`: Linux input button code (`272`=left, `273`=right, `274`=middle, `275`=side, `276`=extra; `0` when unused).
+   - `dx`, `dy`: used when `op === "rel"`.
+   - `id`: pointer/touch ID for `touch_*`.
+   - `src` (optional): `"mouse"` | `"touch"` | `"ray"` (reserved for XR spatial ray).
+
+9. **`wheel`** (Client → Emitter)
+   ```json
+   {"t": "wheel", "winId": 1, "x": 320.0, "y": 140.0, "dx": 0.0, "dy": 15.0, "discrete": true, "ts": 12345}
+   ```
+   - `dx`/`dy`: Wayland axis deltas in logical units (positive `dy` = scroll down, positive `dx` = scroll right).
+
+10. **`key`** (Client → Emitter)
+    ```json
+    {"t": "key", "winId": 1, "code": 30, "down": true, "mods": 0, "locked": 0, "ts": 12345}
+    ```
+    - `code`: Linux evdev keycode (`KEY_A = 30`, `KEY_ENTER = 28`, etc.).
+    - `mods`: XKB depressed modifier bitmask (`1=Shift`, `4=Ctrl`, `8=Alt`, `64=Super`; `-1` to keep current).
+    - `locked`: XKB locked modifier bitmask (`2=CapsLock`, `16=NumLock`; `-1` to keep current).
+    - On client disconnect or window unfocus, the emitter MUST release all pressed keys to prevent stuck keys.
+
+11. **`ime`** (Client → Emitter)
+    ```json
+    {"t": "ime", "winId": 1, "commit": "你好", "preedit": "", "cursor": 0, "delBefore": 0, "delAfter": 0}
+    ```
+    - Maps 1:1 to `zwp_text_input_v3` / `WaylandServer.imeUpdate`.
+
+12. **`clipboard`** (Bidirectional)
+    ```json
+    {"t": "clipboard", "text": "hello world", "seq": 1}
+    ```
+    - Plain UTF-8 text only (`<= 262144` bytes). MUST NOT bridge Wayland `zwp_primary_selection_v1`.
+
+### 3.5 Keepalive & Telemetry (2)
+
+13. **`ping`** (Bidirectional)
+    ```json
+    {"t": "ping", "t0": 1710000000123}
+    ```
+    - Sent every `2000 ms`; connection considered dead after `8000 ms` without response.
+
+14. **`pong`** (Bidirectional)
+    ```json
+    {
+      "t": "pong",
+      "t0": 1710000000123,
+      "serverUs": 987654321,
+      "stats": {"submitted": 420, "encoded": 420, "dropped": 0, "encLatUs": 15800}
+    }
+    ```
+
+---
+
+## 4. Unified Tile UV-Inset Rendering Rule
+
+For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
+1. Look up `layoutEpoch` in the stream's 16-entry `ptsUs → layoutEpoch` ring table (matched via `frame.timestamp`); fall back to latest `layout.epoch` if evicted.
+2. Fetch the matching `layout` snapshot from the 8-entry epoch ring buffer and find all `tiles` with `tile.streamId === S`.
+3. Compute half-pixel inset UV bounds to eliminate YUV 4:2:0 / linear-filter bleeding across atlas gutters:
+   ```text
+   u0 = (tile.x + 0.5) / texW
+   v0 = (tile.y + 0.5) / texH
+   u1 = (tile.x + tile.w - 0.5) / texW
+   v1 = (tile.y + tile.h - 0.5) / texH
+   ```
+   - For per-window streams where `tile = (0, 0, texW, texH)`, this exact same formula degenerates to `[0.5/W .. 1 - 0.5/W]`, matching `CLAMP_TO_EDGE` with zero special-casing.
+   - Emitters packing atlases MUST align tile origins to 64 px CTU boundaries, leave `gutter = 64` px black separation, and clamp/repeat 2 px border pixels where applicable.

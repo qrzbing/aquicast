@@ -13,7 +13,7 @@ Aquicast v1 is a minimal, emitter-agnostic protocol for streaming individual app
    - Default binding is `127.0.0.1` (port `18765`, ephemeral fallback if occupied), natively a browser `[SecureContext]` over USB `adb forward` and headset local loopback with zero TLS certificates.
    - Remote wireless browsers use an HTTPS reverse proxy (e.g., Tailscale `*.ts.net`). Built-in self-signed TLS is out of scope for `v1.0`.
 2. **HTTP Endpoints (same origin)**:
-   - `GET /` → serves the self-contained Aquicast Web Client (`text/html; charset=utf-8`), with `Cache-Control: no-store` and `Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:;`.
+   - `GET /` → serves the self-contained Aquicast Web Client (`text/html; charset=utf-8`), with `Cache-Control: no-store` and `Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:;`.
    - `GET /ws` → WebSocket upgrade endpoint.
    - **No query tokens**: Tokens MUST NOT be passed in URL query strings (`?token=`). Browser launch URLs pass tokens in the URL fragment: `http://127.0.0.1:<port>/#token=<32-hex>`. The web client reads `location.hash`, strips it immediately via `history.replaceState`, and submits the token inside the first WebSocket JSON frame (`client_hello.auth`).
 3. **Origin & CSWSH Protection (HTTP Upgrade)**:

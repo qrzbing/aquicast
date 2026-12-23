@@ -17,15 +17,14 @@ export interface DecoderPool {
 interface Dec { _s: LayoutStream; _dec: VideoDecoder | null; _cfg: Uint8Array | null; _wk: boolean; }
 
 const VD = globalThis.VideoDecoder;
-const cfg = (codec: string, hw?: number | boolean): VideoDecoderConfig =>
-  ({ codec, optimizeForLatency: true, ...(hw ? { hardwareAcceleration: 'prefer-hardware' as const } : {}) });
+const cfg = (codec: string): VideoDecoderConfig => ({ codec, optimizeForLatency: true });
 
 export async function detectProfiles(): Promise<string[] | null> {
   if (!VD) return null;
   try { if (!(await VD.isConfigSupported(cfg('avc1.42001e'))).supported) return null; } catch { return null; }
   const out: string[] = [];
   for (const [c, ...ns] of [['av01.0.08M.08', 'per-window-av1'], ['hvc1.1.6.L123.B0', 'per-window-hevc', 'atlas-hevc']]) {
-    try { if ((await VD.isConfigSupported(cfg(c, 1))).supported) out.push(...ns); } catch {}
+    try { if ((await VD.isConfigSupported(cfg(c))).supported) out.push(...ns); } catch {}
   }
   return [...out, BASELINE_PROFILE];
 }
@@ -49,9 +48,7 @@ export class WebCodecsDecoderPool implements DecoderPool {
       close(d); d._dec = null; d._wk = true;
       if (!VD) return;
       const v = new VD({ output: (f) => (alive(d) ? onF(d._s.id, f, f.timestamp) : f.close()), error: () => recover(d, 'err') });
-      for (const hw of [1, 0]) {
-        try { v.configure(cfg(d._s.codec, hw)); d._dec = v; return; } catch {}
-      }
+      try { v.configure(cfg(d._s.codec)); d._dec = v; return; } catch {}
       v.close();
     };
     const recover = (d: Dec, r: string) => { if (alive(d)) init(d), onK(d._s.id, r); };

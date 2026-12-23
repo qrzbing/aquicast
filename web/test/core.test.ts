@@ -20,6 +20,9 @@ import {
   createSession, sessionBeginConnect, sessionGetStats, sessionOnClose, sessionOnControl,
   sessionOnOpen, sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionTick,
 } from '../core/session.ts';
+import {
+  buildFmp4InitSegment, buildFmp4MediaSegment, extractSpsPps, MseDecoderPool, splitAnnexBNals,
+} from '../platform/decoder_mse.ts';
 
 const vectors = JSON.parse(
   fs.readFileSync(new URL('../../spec/vectors/vectors.json', import.meta.url), 'utf8'),
@@ -379,4 +382,350 @@ test('session: auth handshake, ping/pong heartbeat & timeout, keyframe throttle,
   sessionOnClose(s, 4001, 'invalid_auth');
   assert.equal(s._state, 'error');
   assert.equal(s._closeCode, 4001);
+});
+
+// ---------------------------------------------------------------------------
+// 5. fMP4 / ISO-BMFF Muxer (MSE fallback)
+// ---------------------------------------------------------------------------
+
+interface IsoBox { type: string; size: number; body: Uint8Array; }
+
+function parseBoxes(buf: Uint8Array): IsoBox[] {
+  const out: IsoBox[] = [], dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let off = 0;
+  while (off < buf.byteLength) {
+    assert.ok(off + 8 <= buf.byteLength, `truncated box header at ${off}`);
+    const size = dv.getUint32(off);
+    assert.ok(size >= 8 && off + size <= buf.byteLength, `invalid box size ${size} at ${off}`);
+    const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+    out.push({ type, size, body: buf.subarray(off + 8, off + size) });
+    off += size;
+  }
+  assert.equal(off, buf.byteLength, 'trailing bytes after boxes');
+  return out;
+}
+
+const u32At = (b: Uint8Array, o: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(o);
+const u16At = (b: Uint8Array, o: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint16(o);
+const ascii = (b: Uint8Array, o: number, n: number) => String.fromCharCode(...b.subarray(o, o + n));
+
+test('mse: splitAnnexBNals & extractSpsPps handle 3-byte and 4-byte start codes', () => {
+  const sps = [0x67, 0x64, 0x00, 0x33, 0xac, 0xd9];
+  const pps = [0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+  const aud = [0x09, 0xf0];
+  const idr = [0x65, 0x88, 0x84, 0x00, 0x21];
+  const stream = new Uint8Array([
+    0, 0, 0, 1, ...sps,
+    0, 0, 1, ...pps,
+    0, 0, 1, ...aud,
+    0, 0, 0, 1, ...idr,
+  ]);
+
+  const nals = splitAnnexBNals(stream);
+  assert.equal(nals.length, 4);
+  assert.deepEqual([...nals[0]], sps);
+  assert.deepEqual([...nals[1]], pps);
+  assert.deepEqual([...nals[2]], aud);
+  assert.deepEqual([...nals[3]], idr);
+
+  const extracted = extractSpsPps(nals);
+  assert.deepEqual([...extracted.sps!], sps);
+  assert.deepEqual([...extracted.pps!], pps);
+
+  // Edge cases: empty, no start codes, trailing start code, missing SPS/PPS
+  assert.deepEqual(splitAnnexBNals(new Uint8Array(0)), []);
+  assert.deepEqual(splitAnnexBNals(new Uint8Array([1, 2, 3, 4])), []);
+  assert.deepEqual(splitAnnexBNals(new Uint8Array([0, 0, 1, 0x41, 0, 0, 0, 1])).map((x) => [...x]), [[0x41]]);
+  assert.deepEqual(extractSpsPps([new Uint8Array([0x41, 0x9a])]), { sps: null, pps: null });
+});
+
+test('mse: buildFmp4InitSegment emits valid ftyp/moov/avcC structure and exact box sizes', () => {
+  const sps = new Uint8Array([0x67, 0x64, 0x00, 0x33, 0xac, 0xd9, 0x40]);
+  const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+  const init = buildFmp4InitSegment(sps, pps, 1920, 1080);
+
+  const top = parseBoxes(init);
+  assert.deepEqual(top.map((b) => b.type), ['ftyp', 'moov']);
+
+  // ftyp: isom / iso5 / avc1
+  const ftyp = top[0].body;
+  assert.equal(ascii(ftyp, 0, 4), 'isom');
+  assert.equal(ascii(ftyp, 8, 4), 'isom');
+  assert.equal(ascii(ftyp, 12, 4), 'iso5');
+  assert.equal(ascii(ftyp, 16, 4), 'avc1');
+
+  // moov: mvhd, trak, mvex
+  const moov = parseBoxes(top[1].body);
+  assert.deepEqual(moov.map((b) => b.type), ['mvhd', 'trak', 'mvex']);
+  assert.equal(moov[0].size, 108);
+  assert.equal(u32At(moov[0].body, 12), 90000); // mvhd timescale
+  assert.equal(u32At(moov[0].body, 96), 2);     // next_track_ID
+
+  // trak: tkhd, mdia
+  const trak = parseBoxes(moov[1].body);
+  assert.deepEqual(trak.map((b) => b.type), ['tkhd', 'mdia']);
+  assert.equal(trak[0].size, 92);
+  assert.equal(u32At(trak[0].body, 0), 3);      // v0, flags=3
+  assert.equal(u32At(trak[0].body, 12), 1);     // track_ID
+  assert.equal(u16At(trak[0].body, 76), 1920);  // width (16.16)
+  assert.equal(u16At(trak[0].body, 80), 1080);  // height (16.16)
+
+  // mdia: mdhd, hdlr, minf
+  const mdia = parseBoxes(trak[1].body);
+  assert.deepEqual(mdia.map((b) => b.type), ['mdhd', 'hdlr', 'minf']);
+  assert.equal(mdia[0].size, 32);
+  assert.equal(u32At(mdia[0].body, 12), 90000); // mdhd timescale
+  assert.equal(ascii(mdia[1].body, 8, 4), 'vide');
+
+  // minf: vmhd, dinf, stbl
+  const minf = parseBoxes(mdia[2].body);
+  assert.deepEqual(minf.map((b) => b.type), ['vmhd', 'dinf', 'stbl']);
+  assert.equal(u32At(minf[0].body, 0), 1);      // vmhd flags=1
+  const dref = parseBoxes(minf[1].body);
+  assert.deepEqual(dref.map((b) => b.type), ['dref']);
+  assert.equal(u32At(dref[0].body, 4), 1);
+  assert.equal(parseBoxes(dref[0].body.subarray(8))[0].type, 'url ');
+
+  // stbl: stsd(avc1(avcC)), empty stts/stsc/stsz/stco
+  const stbl = parseBoxes(minf[2].body);
+  assert.deepEqual(stbl.map((b) => b.type), ['stsd', 'stts', 'stsc', 'stsz', 'stco']);
+  assert.equal(u32At(stbl[0].body, 4), 1);
+  const avc1 = parseBoxes(stbl[0].body.subarray(8));
+  assert.deepEqual(avc1.map((b) => b.type), ['avc1']);
+  assert.equal(u16At(avc1[0].body, 24), 1920);
+  assert.equal(u16At(avc1[0].body, 26), 1080);
+
+  const avcC = parseBoxes(avc1[0].body.subarray(78));
+  assert.deepEqual(avcC.map((b) => b.type), ['avcC']);
+  const c = avcC[0].body;
+  assert.equal(c[0], 1);           // configurationVersion
+  assert.equal(c[1], 0x64);        // profile
+  assert.equal(c[2], 0x00);        // compat
+  assert.equal(c[3], 0x33);        // level
+  assert.equal(c[4], 0xff);        // 4-byte length prefix
+  assert.equal(c[5], 0xe1);        // 1 SPS
+  assert.equal(u16At(c, 6), sps.length);
+  assert.deepEqual([...c.subarray(8, 8 + sps.length)], [...sps]);
+  const pOff = 8 + sps.length;
+  assert.equal(c[pOff], 1);        // 1 PPS
+  assert.equal(u16At(c, pOff + 1), pps.length);
+  assert.deepEqual([...c.subarray(pOff + 3, pOff + 3 + pps.length)], [...pps]);
+
+  // mvex -> trex
+  const mvex = parseBoxes(moov[2].body);
+  assert.deepEqual(mvex.map((b) => b.type), ['trex']);
+  assert.equal(u32At(mvex[0].body, 4), 1);
+  assert.equal(u32At(mvex[0].body, 8), 1);
+});
+
+test('mse: buildFmp4MediaSegment emits valid moof/tfdt/trun/mdat and key vs delta flags', () => {
+  const sps = new Uint8Array([0x67, 0x64, 0x00, 0x33]);
+  const pps = new Uint8Array([0x68, 0xeb, 0xe3]);
+  const aud = new Uint8Array([0x09, 0xf0]);
+  const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21, 0xaa]);
+  const slice = new Uint8Array([0x41, 0x9a, 0x01]);
+
+  // Empty when only SPS/PPS/AUD
+  assert.equal(buildFmp4MediaSegment(1, 0, 1500, [sps, pps, aud], true).byteLength, 0);
+
+  // Keyframe with >32-bit decodeTimeTicks to verify tfdt v1 64-bit encoding
+  const bigTick = 0x1_0000_05dc; // 4294968796 (> 2^32)
+  const keySeg = buildFmp4MediaSegment(7, bigTick, 1500, [sps, pps, aud, idr], true);
+  const keyTop = parseBoxes(keySeg);
+  assert.deepEqual(keyTop.map((b) => b.type), ['moof', 'mdat']);
+  assert.equal(keyTop[0].size, 100);
+
+  const moof = parseBoxes(keyTop[0].body);
+  assert.deepEqual(moof.map((b) => b.type), ['mfhd', 'traf']);
+  assert.equal(u32At(moof[0].body, 4), 7); // sequence_number
+
+  const traf = parseBoxes(moof[1].body);
+  assert.deepEqual(traf.map((b) => b.type), ['tfhd', 'tfdt', 'trun']);
+  assert.equal(u32At(traf[0].body, 0), 0x00020000); // default-base-is-moof
+  assert.equal(u32At(traf[0].body, 4), 1);          // track_ID
+
+  // tfdt v1 64-bit
+  assert.equal(traf[1].body[0], 1);
+  assert.equal(u32At(traf[1].body, 4), 1);
+  assert.equal(u32At(traf[1].body, 8), 0x05dc);
+
+  // trun: data_offset === moof.size + 8, duration, size, keyframe flags
+  const trun = traf[2].body;
+  assert.equal(u32At(trun, 0), 0x00000701);
+  assert.equal(u32At(trun, 4), 1);                    // sample_count
+  assert.equal(u32At(trun, 8), keyTop[0].size + 8);   // data_offset -> mdat payload
+  assert.equal(u32At(trun, 12), 1500);                // sample_duration
+  assert.equal(u32At(trun, 16), 4 + idr.length);      // sample_size (SPS/PPS/AUD stripped)
+  assert.equal(u32At(trun, 20), 0x02000000);          // keyframe sample_flags
+
+  // mdat: 4-byte BE length + IDR NAL
+  const mdat = keyTop[1].body;
+  assert.equal(mdat.byteLength, 4 + idr.length);
+  assert.equal(u32At(mdat, 0), idr.length);
+  assert.deepEqual([...mdat.subarray(4)], [...idr]);
+
+  // Delta frame flags
+  const deltaSeg = buildFmp4MediaSegment(8, 1500, 1500, [slice], false);
+  const deltaTop = parseBoxes(deltaSeg);
+  const deltaTrun = parseBoxes(parseBoxes(deltaTop[0].body)[1].body)[2].body;
+  assert.equal(u32At(deltaTrun, 16), 4 + slice.length);
+  assert.equal(u32At(deltaTrun, 20), 0x01010000);     // non-keyframe sample_flags
+});
+
+test('mse: MseDecoderPool handles ManagedMediaSource, serialized queue, 0-FPS IDR paint, live-edge snap, trim, and discontinuity', () => {
+  const g = globalThis as any;
+  const orig = {
+    document: g.document,
+    ManagedMediaSource: g.ManagedMediaSource,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+  };
+
+  let createdVideo: any = null, createdMs: any = null, createdSb: any = null;
+  let rafId = 1;
+  const rafs = new Map<number, () => void>();
+  const appended: Uint8Array[] = [];
+  const removed: [number, number][] = [];
+
+  class FakeSB extends EventTarget {
+    mode = 'segments';
+    updating = false;
+    ranges: [number, number][] = [];
+    get buffered() {
+      const r = this.ranges;
+      return { length: r.length, start: (i: number) => r[i][0], end: (i: number) => r[i][1] };
+    }
+    appendBuffer(buf: Uint8Array) {
+      assert.equal(this.updating, false, 'appendBuffer called while updating');
+      this.updating = true;
+      appended.push(new Uint8Array(buf));
+    }
+    remove(s: number, e: number) {
+      assert.equal(this.updating, false, 'remove called while updating');
+      this.updating = true;
+      removed.push([s, e]);
+      this.ranges = this.ranges.length ? [[Math.max(this.ranges[0][0], e), this.ranges[0][1]]] : [];
+    }
+    finish() { this.updating = false; this.dispatchEvent(new Event('updateend')); }
+  }
+
+  class FakeMMS extends EventTarget {
+    static isTypeSupported = () => true;
+    readyState = 'closed';
+    addSourceBuffer(mime: string) {
+      assert.match(mime, /^video\/mp4; codecs="avc1\.640033"$/);
+      createdSb = new FakeSB();
+      return createdSb;
+    }
+    constructor() { super(); createdMs = this; }
+  }
+
+  class FakeVideo extends EventTarget {
+    muted = false; defaultMuted = false; playsInline = false; autoplay = false; disableRemotePlayback = false;
+    style = { cssText: '' };
+    attrs: Record<string, string> = {};
+    srcObject: any = null;
+    currentTime = 0;
+    paused = true;
+    readyState = 0;
+    videoWidth = 0;
+    videoHeight = 0;
+    playCalls = 0;
+    vfcCb: ((now: number, meta: { mediaTime: number }) => void) | null = null;
+    onloadeddata: (() => void) | null = null;
+    oncanplay: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    setAttribute(k: string, v: string) { this.attrs[k] = v; }
+    removeAttribute(k: string) { delete this.attrs[k]; }
+    play() { this.playCalls++; this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+    load() {}
+    remove() {}
+    requestVideoFrameCallback(cb: (now: number, meta: { mediaTime: number }) => void) { this.vfcCb = cb; }
+  }
+
+  g.document = { createElement: () => (createdVideo = new FakeVideo()), body: { append() {} } };
+  g.ManagedMediaSource = FakeMMS;
+  g.requestAnimationFrame = (fn: () => void) => { const id = rafId++; rafs.set(id, fn); return id; };
+  g.cancelAnimationFrame = (id: number) => { rafs.delete(id); };
+
+  try {
+    const frames: { sid: number; ptsUs: number }[] = [];
+    const keyReqs: { sid: number; r: string }[] = [];
+    const drops: number[] = [];
+    const pool = new MseDecoderPool(
+      (sid, _v, ptsUs) => frames.push({ sid, ptsUs }),
+      (sid, r) => keyReqs.push({ sid, r }),
+      () => false,
+      (sid) => drops.push(sid),
+    );
+
+    pool.sync([{ id: 1, codec: 'avc1.640033', w: 1280, h: 720, fps: 60 }]);
+    assert.ok(createdVideo && createdMs);
+    assert.equal(createdVideo.disableRemotePlayback, true);
+    assert.equal(createdVideo.srcObject, createdMs);
+    assert.equal(createdVideo.muted, true);
+    assert.equal(createdVideo.playsInline, true);
+
+    const cfgPay = new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0, 0, 0, 1, 0x68, 0xeb, 0xe3]);
+    const idrPay = new Uint8Array([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
+    const delPay = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a, 0x01]);
+    const hdr = (type: number, ptsUs: number, flags = 0) => ({ type, flags, streamId: 1, seq: 1, layoutEpoch: 1, encLatUs: 0, ptsUs });
+
+    // Queue config + first IDR before sourceopen (must not drop or throw)
+    pool.feed(hdr(1, 0), cfgPay);
+    pool.feed(hdr(2, 10000), idrPay);
+    assert.equal(appended.length, 0);
+
+    // Open ManagedMediaSource -> appends init segment first
+    createdMs.readyState = 'open';
+    createdMs.dispatchEvent(new Event('sourceopen'));
+    assert.equal(appended.length, 1);
+    assert.equal(parseBoxes(appended[0])[0].type, 'ftyp');
+
+    // Finish init -> automatically appends IDR media segment (serialized)
+    createdSb.finish();
+    assert.equal(appended.length, 2);
+    assert.equal(parseBoxes(appended[1])[0].type, 'moof');
+
+    // Simulate 0-FPS single IDR buffered [0, 0.01667] -> play() + currentTime nudge + instant paint
+    createdSb.ranges = [[0, 1 / 60]];
+    createdVideo.readyState = 2;
+    createdVideo.videoWidth = 1280;
+    createdVideo.videoHeight = 720;
+    createdSb.finish();
+    assert.equal(createdVideo.playCalls, 1);
+    assert.equal(createdVideo.currentTime, 0);
+
+    // Flush rAF fallback paint and rVFC paint
+    for (const [id, fn] of [...rafs]) rafs.delete(id), fn();
+    assert.deepEqual(frames.at(-1), { sid: 1, ptsUs: 10000 });
+    createdVideo.vfcCb?.(16, { mediaTime: 0 });
+    assert.deepEqual(frames.at(-1), { sid: 1, ptsUs: 10000 });
+
+    // Pitfall 2: live-edge snap (> 0.12s behind) & buffer trim (> 3.0s)
+    createdSb.ranges = [[0, 3.5]];
+    createdVideo.currentTime = 0.2;
+    pool.feed(hdr(3, 20000), delPay);
+    assert.ok(Math.abs(createdVideo.currentTime - 3.48) < 1e-6);
+    assert.deepEqual(removed, [[0, 2.5]]);
+    createdSb.finish(); // finish trim -> appends queued delta segment
+    assert.equal(appended.length, 3);
+
+    // Backlog > 8 delta frames drops stale queued deltas cleanly and requests keyframe
+    for (let i = 0; i < 10; i++) pool.feed(hdr(3, 30000 + i), delPay);
+    assert.equal(keyReqs.at(-1)?.r, 'stall');
+
+    // DISCONTINUITY + KEY clears queue and keeps tfdt contiguous
+    pool.feed(hdr(2, 50000, 1), idrPay);
+    createdSb.finish();
+    const lastMoof = parseBoxes(appended.at(-1)!)[0];
+    const lastTfdt = parseBoxes(parseBoxes(lastMoof.body)[1].body)[1].body;
+    assert.equal(u32At(lastTfdt, 8), 2 * 1500); // frame index 2 (0=IDR, 1=delta, 2=recovery IDR; dropped backlog left no gap!)
+
+    pool.closeAll();
+    assert.deepEqual(drops, [1]);
+  } finally {
+    Object.assign(g, orig);
+  }
 });

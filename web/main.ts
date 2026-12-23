@@ -6,22 +6,20 @@ import {
   type WindowFrame,
 } from './core/layout.ts';
 import {
-  decodeVideoPacket, parseServerMessage, parseTokenFragment, WS_CLOSE_AUTH_FAILED,
+  BASELINE_PROFILE, decodeVideoPacket, parseServerMessage, parseTokenFragment, WS_CLOSE_AUTH_FAILED,
   type ControlMessage, type LayoutTile,
 } from './core/proto.ts';
 import {
   createSession, sessionBeginConnect, sessionOnClose, sessionOnControl, sessionOnOpen,
   sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionRoll, sessionTick,
 } from './core/session.ts';
-import {
-  checkDecoderStalls, closeAllDecoders, detectProfiles, feedStream, initDecoders,
-  recoverAllDecoders, syncDecoders,
-} from './platform/decoder_webcodecs.ts';
+import { MseDecoderPool } from './platform/decoder_mse.ts';
+import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
   btn, cap, copyClipboard, D, initInput, mk, nav, noop, on, onRemoteClipboard, pasteClipboard,
   pd, releaseAllKeys, setKeyboardLock, tog, tx, W,
 } from './platform/dom_input.ts';
-import { renderTile, uploadFrame } from './platform/renderer_webgl2.ts';
+import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
 const L = location, now = Date.now, fs = () => D.fullscreenElement;
 const [bar, st, ss, wsEl, mb, imeEl, au, fm, at, ae] = D.querySelectorAll('[id]') as any;
@@ -29,7 +27,9 @@ const [bar, st, ss, wsEl, mb, imeEl, au, fm, at, ae] = D.querySelectorAll('[id]'
 const sess = createSession(), lay = createLayoutState();
 const wins = new Map<number, HTMLDivElement>();
 
-let ws: WebSocket | null = null, tok = parseTokenFragment(L.hash) || '', profs: string[] = [];
+const forceMse = /(?:^|[?#&])mse=1(?:$|[&#])/.test(L.search + L.hash);
+let ws: WebSocket | null = null, tok = parseTokenFragment(L.hash) || '', profs: string[] = [], mode = '';
+let dec: DecoderPool | null = null;
 if (tok) history.replaceState(null, '', L.pathname + L.search);
 
 const vp = () => ({ w: wsEl.clientWidth, h: wsEl.clientHeight });
@@ -43,7 +43,7 @@ const hud = () => {
   sessionRoll(sess, now());
   st.style.color = ok ? '#2c5' : s === 'error' ? '#f55' : '#fa0';
   tx(st, ok ? sess._emitter || 'OK' : sess._err || s);
-  tx(ss, ok ? `${sess._fps}fps ${sess._lat / 1e3 | 0}ms ${sess._rtt}ms ${sess._profile}` : '');
+  tx(ss, ok ? `${mode} ${sess._fps}fps ${sess._lat / 1e3 | 0}ms ${sess._rtt}ms ${sess._profile}` : mode);
 };
 
 const showAuth = (err?: unknown) => { tx(ae, typeof err === 'string' ? err : ''); au.hidden = false; at.focus(); };
@@ -58,14 +58,12 @@ const focWin = (winId: number) => focusWindow(lay, winId) && (syncBoxes(), wc(wi
 initInput(send, lay, focWin, au, wsEl, imeEl, mb);
 if (nav.maxTouchPoints) mb.hidden = false;
 
-initDecoders(
-  (sid, f) => {
-    uploadFrame(sid, f);
-    resolveLayoutForFrame(lay, sid, f.timestamp)?.tiles.forEach((t) => t.streamId === sid && draw(t));
-  },
-  (sid, r) => send(sessionRequestKeyframe(sess, sid, r, now())),
-  (id, q) => sessionReportQueue(sess, id, q, now()),
-);
+const onFrame = (sid: number, f: FrameSource, ptsUs: number) => {
+  uploadFrame(sid, f);
+  resolveLayoutForFrame(lay, sid, ptsUs)?.tiles.forEach((t) => t.streamId === sid && draw(t));
+};
+const onKey = (sid: number, r: string) => send(sessionRequestKeyframe(sess, sid, r, now()));
+const onQ = (id: number, q: number) => sessionReportQueue(sess, id, q, now());
 
 on(wsEl, 'pointerdown', (e: PointerEvent) => {
   const el = e.target as HTMLElement, win = el.closest<HTMLDivElement>('.w'), tag = el.tagName;
@@ -101,7 +99,7 @@ const connect = () => {
       send(sessionOnControl(sess, msg, t0).reply);
       if (msg.t === 'layout') {
         commitLayout(lay, msg, vp());
-        syncDecoders(msg.streams);
+        dec!.sync(msg.streams);
         wins.forEach((r, id) => lay._wins.has(id) || (r.remove(), wins.delete(id)));
         msg.tiles.forEach((t) => {
           const id = t.winId;
@@ -121,13 +119,13 @@ const connect = () => {
       if (!p) return;
       const h = p.header;
       if (h.layoutEpoch) recordFramePts(lay, h.streamId, h.ptsUs, h.layoutEpoch);
-      feedStream(h, p.payload);
+      dec!.feed(h, p.payload);
       sessionRecordFrame(sess, h.encLatUs, p.payload.length, t0);
     }
   };
   sock.onclose = (ev) => {
     const c = ev.code;
-    ws = null; releaseAllKeys(); closeAllDecoders();
+    ws = null; releaseAllKeys(); dec?.closeAll();
     tx(wsEl, ''); wins.clear();
     resetLayout(lay); sessionOnClose(sess, c, ev.reason); hud();
     if (c === WS_CLOSE_AUTH_FAILED) showAuth('Auth');
@@ -145,7 +143,7 @@ const bIme = addB('IME', () => (tog(bIme, 'on', !(mb.hidden = !mb.hidden)), imeE
 addB('Key', showAuth);
 
 on(D, 'fullscreenchange', () => setKeyboardLock(tog(bFull, 'on', !!fs())));
-on(D, 'visibilitychange', () => { D.hidden ? releaseAllKeys() : isOk() && recoverAllDecoders('vis'); });
+on(D, 'visibilitychange', () => { D.hidden ? releaseAllKeys() : isOk() && dec?.recoverAll('vis'); });
 on(W, 'resize', () => { if (lay._wins.size === 1 || vp().w < 720) arr(true); });
 on(fm, 'submit', (e: Event) => { pd(e); tok = at.value.trim(); at.value = ''; connect(); });
 
@@ -153,8 +151,13 @@ setInterval(() => {
   const t = sessionTick(sess, now());
   send(t.sendPing);
   if (t.timedOut) ws?.close();
-  if (isOk()) checkDecoderStalls();
+  if (isOk()) dec?.checkStalls();
   hud();
 }, 250);
 
-detectProfiles().then((p) => { profs = p; connect(); });
+(async () => {
+  const wcProfs = !forceMse && W.isSecureContext ? await detectProfiles() : null;
+  if (wcProfs) mode = 'WC', profs = wcProfs, dec = new WebCodecsDecoderPool(onFrame, onKey, onQ);
+  else mode = 'MSE', profs = [BASELINE_PROFILE], dec = new MseDecoderPool(onFrame, onKey, onQ, removeStreamTex);
+  hud(); connect();
+})();

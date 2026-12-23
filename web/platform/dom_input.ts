@@ -7,7 +7,6 @@ import { MAX_CLIPBOARD_BYTES, type ClipboardMsg, type ControlMessage, type Point
 
 const downSet = new Set<number>(), MODS = [1, 4, 8, 64];
 export const D = document, W = window, nav = navigator, noop = () => {};
-const clp = nav.clipboard;
 export const on = (el: EventTarget, ev: string, fn: (e: any) => void, opt?: AddEventListenerOptions) => el.addEventListener(ev, fn, opt);
 export const tog = (el: Element, c: string, v?: boolean) => el.classList.toggle(c, v);
 export const pd = (e: Event) => e.preventDefault();
@@ -95,9 +94,20 @@ export function releaseAllKeys(): void {
   downSet.clear(); syncMods(true);
 }
 
-export const setKeyboardLock = (a: boolean): void => { try { (nav as any).keyboard?.[a ? 'lock' : 'unlock']?.()?.catch?.(noop); } catch {} };
-const wt = (s: string) => clp?.writeText(s);
-export const onRemoteClipboard = (m: ClipboardMsg): void => { wt(lastClip = m.text)?.catch(noop); };
-export const pasteClipboard = async (): Promise<void> => { sendClip((await clp?.readText().catch(noop)) || prompt('Paste')); };
-const fbCopy = () => { imeEl.value = lastClip; imeEl.select(); D.execCommand('copy'); imeEl.value = ''; };
-export const copyClipboard = (): void => { if (lastClip) wt(lastClip)?.catch(fbCopy) || fbCopy(); };
+export const setKeyboardLock = (a: boolean): void => {
+  if (!W.isSecureContext) return;
+  try { (nav as any).keyboard?.[a ? 'lock' : 'unlock']?.()?.catch?.(noop); } catch {}
+};
+const clp = () => (W.isSecureContext ? nav.clipboard : null);
+const wt = (s: string) => { try { return clp()?.writeText?.(s); } catch { return; } };
+export const onRemoteClipboard = (m: ClipboardMsg): void => { wt(lastClip = m.text)?.catch?.(noop); };
+export const pasteClipboard = async (): Promise<void> => {
+  let t: string | void | null = null;
+  try { t = await clp()?.readText?.(); } catch {}
+  sendClip(t || prompt('Paste'));
+};
+const fbCopy = () => {
+  try { imeEl.value = lastClip; imeEl.focus(); imeEl.select(); imeEl.setSelectionRange(0, 9e9); D.execCommand('copy'); } catch {}
+  imeEl.value = '';
+};
+export const copyClipboard = (): void => { if (lastClip) wt(lastClip)?.catch?.(fbCopy) || fbCopy(); };

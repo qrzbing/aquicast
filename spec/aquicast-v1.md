@@ -224,7 +224,7 @@ For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
 
 ## 5. v1.1 Backward-Compatible Extensions
 
-Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, and browser Pointer Lock relative mouse capture. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
+Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, browser Pointer Lock relative mouse capture, browser-to-Linux file drag-and-drop, and bidirectional image clipboard. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
 
 ### 5.1 Handshake Capabilities & Initial Viewport
 
@@ -237,6 +237,8 @@ Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged
    - `"active-set"`: emitter supports Mode 3 offscreen culling based on `viewport.visible`.
    - `"launcher"`: emitter exposes the allowlisted remote app launcher messages (`app_list_req` / `app_list` / `app_launch` / `app_launch_ack`).
    - `"pointer-lock"`: emitter advertises per-window pointer lock requests (`layout.tiles[].ptrLocked`, `win_meta.ptrLocked`) and accepts `win_ctrl` `op: "ptr_lock"` notifications plus locked raw relative pointer input.
+   - `"file-drop"`: emitter accepts browser-to-Linux file drag-and-drop uploads via `POST /drop`.
+   - `"image-clipboard"`: emitter supports bidirectional image clipboard via `POST /clip/image`, `GET /clip/image?seq=<n>`, and the `clipboard_img` WebSocket notification.
 
 ### 5.2 Dynamic Viewport & Active-Set Reporting
 
@@ -319,3 +321,52 @@ Enables true raw relative mouse input for 3D games and apps that request Wayland
      {"t": "wheel", "winId": 1, "x": 0, "y": 0, "dx": 0.0, "dy": 15.0, "discrete": true, "ts": 12370}
      ```
    - **Recapture click swallowing & graceful fallback**: when `ptrLocked` is `true` and browser Pointer Lock is not yet active, a mouse click on the canvas requests Pointer Lock and swallows the matching `pointerdown`/`pointerup` pair so no bogus click leaks to the guest. If the browser denies Pointer Lock (`pointerlockerror` / rejected promise), clients fall back to normal absolute pointer events for that window until the guest re-requests lock or the user triggers manual lock.
+
+### 5.6 File Drop (`"file-drop"`) & Image Clipboard (`"image-clipboard"`)
+
+Transfers binary file drops and clipboard images over same-origin HTTP side-channel endpoints alongside the existing WebSocket control plane, preserving `"v": 1` and keeping large binary payloads off the JSON text frame channel.
+
+#### Common HTTP Side-Channel Security Requirements
+All side-channel endpoints (`POST /drop`, `POST /clip/image`, `GET /clip/image`) share strict security invariants:
+- **Bearer authentication only**: Clients MUST send `Authorization: Bearer <32-hex-token>`. Tokens MUST NEVER be passed in URL query strings (`?token=`). Emitters verify the token in constant time and reject invalid/missing credentials with `401 Unauthorized`.
+- **Origin / Host validation**: Emitters MUST enforce the exact same strict `Origin` / `Host` checks as §1.3 (rejecting duplicate `Origin`, literal `"null"`, or cross-origin requests with `403 Forbidden`).
+- **Response hardening headers**: All responses MUST include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+
+#### 1. Browser → Linux File Drop (`POST /drop`)
+- **Limits**: maximum `128 MiB` (`134217728` bytes) per file, `256 MiB` (`268435456` bytes) total per batch, and `16` files per drop batch. Clients validate these limits before uploading; emitters enforce them server-side (`413 Payload Too Large` / `400 Bad Request`).
+- **Request**: Raw file bytes as the HTTP body, uploaded sequentially (`index = 0 .. count - 1`) for multi-file batches, with headers:
+  - `Authorization: Bearer <token>` (required)
+  - `X-Cast-Win`: target `winId` (integer string)
+  - `X-Cast-X`: window-local logical drop X coordinate (number string)
+  - `X-Cast-Y`: window-local logical drop Y coordinate (number string)
+  - `X-Cast-Name`: percent-encoded UTF-8 filename (`encodeURIComponent(file.name)`)
+  - `X-Cast-Mime`: MIME type string (empty string `""` if unknown)
+  - `X-Cast-Count`: total file count in the drop batch (`"1"` for single-file drops, `"2".."16"` for multi-file batches)
+  - `X-Cast-Batch`: 16-char lowercase hex batch identifier (present when `X-Cast-Count > 1`)
+  - `X-Cast-Index`: zero-based file index `"0".."count-1"` (present when `X-Cast-Count > 1`)
+- **Response** (`application/json`):
+  ```json
+  {"ok": true, "accepted": true, "path": "/run/user/0/dnd/a1b2c3d4/photo.png"}
+  ```
+  - When the guest application declines Wayland drag-and-drop (or cannot accept the drop directly), the emitter stages the file(s) on disk and responds with `"accepted": false` and the staged `"path"` (e.g. `"/run/user/0/dnd/..."`). On error, the emitter responds with a non-2xx status and optional `{"ok": false, "msg": "..."}`.
+
+#### 2. Browser → Linux Image Clipboard (`POST /clip/image`)
+- **Limits**: payload size MUST be `> 0` and `<= 16 MiB` (`16777216` bytes).
+- **Request**: Raw image bytes as the HTTP body, with headers:
+  - `Authorization: Bearer <token>` (required)
+  - `Content-Type`: image MIME type (e.g. `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream` if unknown)
+- **Response** (`application/json`): `200 OK` with `{"ok": true}` on success, or non-2xx with optional `{"ok": false, "msg": "..."}` on failure (`413` if `> 16 MiB`, `415` if unsupported).
+
+#### 3. Linux → Browser Image Clipboard (`clipboard_img` + `GET /clip/image`)
+20. **`clipboard_img`** (Emitter → Client, WebSocket JSON control message)
+    ```json
+    {"t": "clipboard_img", "seq": 5, "mime": "image/png", "size": 184320}
+    ```
+    - `seq` (`number`): monotonic clipboard sequence number (`>= 0`).
+    - `mime` (`string`): image MIME type (e.g. `"image/png"`, `"image/jpeg"`, `"image/webp"`).
+    - `size` (`number`): payload size in bytes (`1 .. 16777216`).
+    - Receiving `clipboard` (text) supersedes any prior `clipboard_img`, and receiving `clipboard_img` supersedes any prior `clipboard` (text) as the active remote clipboard content.
+- **Image fetch (`GET /clip/image?seq=<n>`)**:
+  - Client fetches the image on demand with `Authorization: Bearer <token>` (NEVER `?token=` in the query string).
+  - Emitter responds `200 OK` with the raw image bytes, `Content-Type: <mime>`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`, or `404 Not Found` if `seq` is stale or unavailable.
+  - On `[SecureContext]` browsers with `navigator.clipboard.write` + `ClipboardItem`, clients convert non-PNG blobs to `image/png` before writing `ClipboardItem({ "image/png": pngBlob })`. On non-secure HTTP LAN origins or if clipboard write is rejected, clients display an inline preview modal with right-click copy and download fallback.

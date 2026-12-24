@@ -5,6 +5,10 @@ export const PROTOCOL_VERSION = 1, VIDEO_HEADER_SIZE = 24;
 export const FRAME_CONFIG = 1, FRAME_KEY = 2, FRAME_DELTA = 3;
 export const FLAG_DISCONTINUITY = 1, FLAG_CONFIG_INLINE = 2;
 export const MAX_CTRL_BYTES = 65536, MAX_CLIPBOARD_BYTES = 262144;
+export const MAX_DROP_FILE_BYTES = 128 * 1024 * 1024;
+export const MAX_DROP_BATCH_BYTES = 256 * 1024 * 1024;
+export const MAX_DROP_FILES = 16;
+export const MAX_CLIP_IMAGE_BYTES = 16 * 1024 * 1024;
 export const WS_CLOSE_AUTH_FAILED = 4001, WS_CLOSE_PROTO_MISMATCH = 4002, WS_CLOSE_SUPERSEDED = 4003;
 export const BASELINE_PROFILE = 'atlas-h264';
 
@@ -39,6 +43,7 @@ export interface WheelMsg { t: 'wheel'; winId: number; x: number; y: number; dx:
 export interface KeyMsg { t: 'key'; winId: number; code: number; down: boolean; mods: number; locked: number; ts: number; }
 export interface ImeMsg { t: 'ime'; winId: number; commit: string; preedit: string; cursor: number; delBefore: number; delAfter: number; }
 export interface ClipboardMsg { t: 'clipboard'; text: string; seq: number; }
+export interface ClipboardImgMsg { t: 'clipboard_img'; seq: number; mime: string; size: number; }
 export interface PingMsg { t: 'ping'; t0: number; }
 export interface PongMsg { t: 'pong'; t0: number; serverUs?: number; stats?: PongStats; }
 export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; }
@@ -48,7 +53,7 @@ export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string;
 export interface AppLaunchAckMsg { t: 'app_launch_ack'; instId: string; appKey: string; ok: boolean; msg: string; }
 export type ControlMessage =
   | ClientHelloMsg | ServerHelloMsg | ErrorMsg | LayoutMsg | WinMetaMsg | WinCtrlMsg
-  | KeyframeReqMsg | PointerMsg | WheelMsg | KeyMsg | ImeMsg | ClipboardMsg | PingMsg | PongMsg
+  | KeyframeReqMsg | PointerMsg | WheelMsg | KeyMsg | ImeMsg | ClipboardMsg | ClipboardImgMsg | PingMsg | PongMsg
   | ViewportMsg | AppListReqMsg | AppListMsg | AppLaunchMsg | AppLaunchAckMsg;
 
 export function encodeVideoHeader(h: VideoHeader): Uint8Array {
@@ -112,6 +117,7 @@ export function parseServerMessage(json: string): ControlMessage | null {
     if (!isObj(m) || typeof m.t !== 'string') return null;
     if (m.t === 'layout' && (!Array.isArray(m.streams) || !Array.isArray(m.tiles))) return null;
     if (m.t === 'app_list' && !Array.isArray(m.apps)) return null;
+    if (m.t === 'clipboard_img' && (!isNum(m.seq) || typeof m.mime !== 'string' || !isNum(m.size))) return null;
     return m as unknown as ControlMessage;
   } catch { return null; }
 }
@@ -147,6 +153,7 @@ const ALL_SPECS: Record<string, string> = {
   key: 'winId:n code:n down:b mods:n locked:n ts:n',
   ime: 'winId:n commit:s preedit:s cursor:n delBefore:n delAfter:n',
   clipboard: 'text:s seq:n',
+  clipboard_img: 'seq:n mime:s size:n',
   ping: 't0:n',
   pong: 't0:n',
   viewport: 'w:n h:n dpr:n cols:n visible:N',
@@ -188,9 +195,56 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
     (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean')
   )) return null;
   if (raw.t === 'pointer' && !/^(move|down|up|leave|rel|touch_down|touch_move|touch_up)$/.test(raw.op as string)) return null;
+  if (raw.t === 'clipboard_img' && (
+    (raw.seq as number) < 0 || !(raw.mime as string) ||
+    (raw.size as number) <= 0 || (raw.size as number) > MAX_CLIP_IMAGE_BYTES
+  )) return null;
   return raw as unknown as ControlMessage;
 }
 
 export function parseControlMessage(json: string): ControlMessage | null {
   try { return validateControlMessage(JSON.parse(json)); } catch { return null; }
+}
+
+export function formatBytes(bytes: number): string {
+  const b = Math.max(0, Math.round(bytes));
+  return b < 1024 ? `${b} B`
+    : b < 1048576 ? `${Math.round(b / 1024)} KB`
+    : `${(b / 1048576).toFixed(b < 10485760 ? 1 : 0)} MB`;
+}
+
+export function randomHex16(): string {
+  const b = new Uint8Array(8);
+  globalThis.crypto?.getRandomValues
+    ? crypto.getRandomValues(b)
+    : b.forEach((_, i) => (b[i] = Math.random() * 256));
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+export function pickImageMime(types: readonly string[]): string | null {
+  for (const p of ['image/png', 'image/jpeg', 'image/webp']) if (types.includes(p)) return p;
+  return types.find((t) => /^image\//i.test(t)) ?? null;
+}
+
+export function validateDropFiles(files: readonly { name: string; size: number }[]): string | null {
+  if (files.length > MAX_DROP_FILES) return `Too many files (max ${MAX_DROP_FILES})`;
+  let total = 0;
+  for (const f of files) {
+    if (f.size > MAX_DROP_FILE_BYTES) return `${f.name} exceeds ${formatBytes(MAX_DROP_FILE_BYTES)}`;
+    total += f.size;
+  }
+  return total > MAX_DROP_BATCH_BYTES ? `Batch exceeds ${formatBytes(MAX_DROP_BATCH_BYTES)}` : null;
+}
+
+export function buildDropHeaders(
+  tok: string, winId: number, x: number, y: number,
+  name: string, mime: string, index: number, count: number, batchId = '',
+): Record<string, string> {
+  return {
+    Authorization: 'Bearer ' + tok,
+    'X-Cast-Win': '' + winId, 'X-Cast-X': '' + x, 'X-Cast-Y': '' + y,
+    'X-Cast-Name': encodeURIComponent(name), 'X-Cast-Mime': mime || '',
+    'X-Cast-Count': '' + count,
+    ...(count > 1 ? { 'X-Cast-Batch': batchId, 'X-Cast-Index': '' + index } : {}),
+  };
 }

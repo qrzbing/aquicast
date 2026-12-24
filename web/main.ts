@@ -8,7 +8,7 @@ import {
   scrollToWindow, setColumnMode,
 } from './core/layout.ts';
 import {
-  BASELINE_PROFILE, decodeVideoPacket, parseServerMessage, parseTokenFragment, WS_CLOSE_AUTH_FAILED,
+  BASELINE_PROFILE, decodeVideoPacket, formatBytes, parseServerMessage, parseTokenFragment, WS_CLOSE_AUTH_FAILED,
   type AppListMsg, type ControlMessage, type LayoutTile,
 } from './core/proto.ts';
 import {
@@ -18,17 +18,18 @@ import {
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
-  blurIme, btn, clearPointerLockState, copyClipboard, D, exitPointerLock, focusIme, getLockedWinId,
-  initInput, isPointerLockDenied, isTouchInput, mk, nav, noop, on, onRemoteClipboard, pasteClipboard,
-  pd, releaseAllKeys, requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
+  blurIme, btn, clearDropState, clearPointerLockState, clearRemoteClipboardImg, closeModal, copyClipboard, D,
+  exitPointerLock, focusIme, getLockedWinId, initInput, initTransfer, isModalOpen, isPointerLockDenied,
+  isTouchInput, mk, nav, noop, on, onRemoteClipboard, onRemoteClipboardImg, pasteClipboard, pd, releaseAllKeys,
+  requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
 } from './platform/dom_input.ts';
 import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
 const L = location, now = Date.now, fs = () => D.fullscreenElement;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => D.getElementById(id) as T;
 const st = $('s'), ss = $('t'), tabsEl = $('tabs'), actEl = $('act');
-const wsEl = $('w'), trEl = $('tr'), plEl = $('pl'), emEl = $('em'), mb = $('m');
-const imeEl = $<HTMLTextAreaElement>('i'), drEl = $('dr');
+const wsEl = $('w'), trEl = $('tr'), plEl = $('pl'), ntEl = $('nt'), emEl = $('em'), mb = $('m');
+const imeEl = $<HTMLTextAreaElement>('i'), drEl = $('dr'), mdEl = $('md');
 const au = $('a'), fm = $<HTMLFormElement>('f'), at = $<HTMLInputElement>('k'), ae = $('e');
 
 const sess = createSession(), lay = createLayoutState();
@@ -38,7 +39,7 @@ const tabMap = new Map<number, HTMLDivElement>();
 const forceMse = /(?:^|[?#&])mse=1(?:$|[&#])/.test(L.search + L.hash);
 let ws: WebSocket | null = null, tok = parseTokenFragment(L.hash) || '', profs: string[] = [], mode = '';
 let dec: DecoderPool | null = null;
-let vpTm: any = 0, lastVpKey = '', prevEff = 1, lastWheelAt = 0;
+let vpTm: any = 0, ntTm: any = 0, lastVpKey = '', prevEff = 1, lastWheelAt = 0;
 let appList: AppListMsg | null = null, appReq = false, launchPend = false;
 let launchMsg = '', launchOk: boolean | null = null;
 const launching = new Map<string, any>();
@@ -181,10 +182,21 @@ const syncLockUi = () => {
   plEl.hidden = !(want && !isLocked && !isPointerLockDenied(fid!) && !isInputBlocked());
 };
 
+const notify = (msg: string, kind: '' | 'ok' | 'er' = '', ms = 2500) => {
+  clearTimeout(ntTm); ntTm = 0;
+  if (!msg) { ntEl.hidden = true; return; }
+  tx(ntEl, msg);
+  tog(ntEl, 'ok', kind === 'ok');
+  tog(ntEl, 'er', kind === 'er');
+  ntEl.hidden = false;
+  if (ms > 0) ntTm = setTimeout(() => { ntEl.hidden = true; }, ms);
+};
+
 const closeDrawer = () => {
   drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); focusIme();
 };
 const openDrawer = () => {
+  closeModal(false);
   drEl.hidden = false; tog(bApp, 'on', true);
   blurIme(); exitPointerLock(); releaseAllKeys();
   syncLockUi();
@@ -193,6 +205,7 @@ const openDrawer = () => {
 };
 const showAuth = (err?: unknown) => {
   tx(ae, typeof err === 'string' ? err : ''); au.hidden = false;
+  closeModal(false);
   blurIme(); exitPointerLock(); closeDrawer(); releaseAllKeys();
   syncLockUi(); at.focus();
 };
@@ -268,7 +281,7 @@ const stepFocus = (dir: number) => {
   if (nextId !== fid) focWin(nextId);
 };
 
-const isInputBlocked = () => !au.hidden || !drEl.hidden || !emEl.hidden;
+const isInputBlocked = () => !au.hidden || !drEl.hidden || !emEl.hidden || isModalOpen();
 initInput(send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb, syncLockUi);
 if (nav.maxTouchPoints) mb.hidden = false;
 
@@ -298,9 +311,12 @@ const onFrame = (sid: number, f: FrameSource, ptsUs: number) => {
 const onKey = (sid: number, r: string) => send(sessionRequestKeyframe(sess, sid, r, now()));
 const onQ = (id: number, q: number) => sessionReportQueue(sess, id, q, now());
 
+const resetUi = () => {
+  exitPointerLock(); clearPointerLockState(); clearDropState(); clearRemoteClipboardImg(); closeModal(false);
+};
 const connect = () => {
   if (!tok) return showAuth();
-  if (ws) { ws.onclose = null; ws.close(); exitPointerLock(); clearPointerLockState(); }
+  if (ws) { ws.onclose = null; ws.close(); resetUi(); }
   au.hidden = true; sessionBeginConnect(sess); syncLockUi(); hud();
 
   const sock = ws = new WebSocket('ws' + L.origin.slice(4) + '/ws');
@@ -368,6 +384,8 @@ const connect = () => {
         syncLaunchers();
       } else if (msg.t === 'clipboard') {
         onRemoteClipboard(msg);
+      } else if (msg.t === 'clipboard_img') {
+        onRemoteClipboardImg(msg);
       }
     } else {
       const p = decodeVideoPacket(ev.data);
@@ -383,7 +401,7 @@ const connect = () => {
     ws = null; clearTimeout(vpTm); vpTm = 0; lastVpKey = '';
     launching.forEach((id) => clearTimeout(id)); launching.clear();
     appList = null; appReq = false; launchPend = false; launchMsg = ''; launchOk = null;
-    exitPointerLock(); clearPointerLockState();
+    resetUi();
     blurIme(); releaseAllKeys(); dec?.closeAll();
     tx(trEl, ''); colsMap.clear(); tx(tabsEl, ''); tabMap.clear();
     resetLayout(lay); emEl.hidden = true; closeDrawer();
@@ -419,8 +437,24 @@ const bFull = addB('Full', () => {
   if (p?.then) p.catch(noop).finally(() => focusIme());
   else focusIme();
 });
-addB('Paste', pasteClipboard);
-addB('Copy', copyClipboard);
+addB('Paste', () => { void pasteClipboard(); });
+const bCopy = addB('Copy', () => { void copyClipboard(); }, 'Copy');
+initTransfer({
+  getToken: () => tok,
+  isConnected: isOk,
+  hasFeature: (f) => sessionHasFeature(sess, f),
+  onNotify: notify,
+  modalEl: mdEl,
+  onModalChange: (open) => {
+    if (open && !drEl.hidden) { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; }
+    syncLockUi();
+  },
+  onClipState: (img) => {
+    tx(bCopy, img ? 'Copy*' : 'Copy');
+    tog(bCopy, 'on', !!img);
+    bCopy.title = img ? `Copy image (${formatBytes(img.size)})` : 'Copy';
+  },
+});
 const bIme = addB('IME', () => {
   const show = !bIme.classList.contains('on');
   mb.hidden = !show;

@@ -10,12 +10,15 @@ import {
 } from './proto.ts';
 
 export const CLIENT_ID_STORAGE_KEY = 'aq_cid';
+export const SESSION_TOKEN_STORAGE_KEY = 'aq_tok';
 export const WIN_CID_PREFIX = 'aq_cid:';
 export const CID_CHANNEL_NAME = 'aq_cid_v1';
+export const DEFAULT_CID_PROBE_TIMEOUT_MS = 100;
 
 export interface SimpleStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export interface NameCarrier {
@@ -34,11 +37,39 @@ export interface ClientIdResolution {
   close: () => void;
 }
 
+const getSessionStorage = (storage?: SimpleStorage | null): SimpleStorage | null => {
+  if (storage !== undefined) return storage;
+  try { return typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { return null; }
+};
+
+export function readSessionToken(storage?: SimpleStorage | null): string | null {
+  const st = getSessionStorage(storage);
+  if (!st) return null;
+  try {
+    const v = (st.getItem(SESSION_TOKEN_STORAGE_KEY) || '').trim();
+    return v && !/\s/.test(v) ? v : null;
+  } catch { return null; }
+}
+
+export function writeSessionToken(tok: string, storage?: SimpleStorage | null): void {
+  const st = getSessionStorage(storage);
+  if (!st) return;
+  const v = (tok || '').trim();
+  if (!v || /\s/.test(v)) return;
+  try { st.setItem(SESSION_TOKEN_STORAGE_KEY, v); } catch {}
+}
+
+export function clearSessionToken(storage?: SimpleStorage | null): void {
+  const st = getSessionStorage(storage);
+  if (!st) return;
+  try {
+    if (typeof st.removeItem === 'function') st.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    else st.setItem(SESSION_TOKEN_STORAGE_KEY, '');
+  } catch {}
+}
+
 const resolveEnv = (storage?: SimpleStorage | null, winObj?: NameCarrier | null) => {
-  let st = storage;
-  if (st === undefined) {
-    try { st = typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { st = null; }
-  }
+  const st = getSessionStorage(storage);
   let win = winObj;
   if (win === undefined) {
     try { win = typeof globalThis !== 'undefined' && 'window' in globalThis ? (globalThis as any).window : null; } catch { win = null; }
@@ -85,7 +116,7 @@ export async function resolveClientIdWithBroadcast(
   storage?: SimpleStorage | null,
   winObj?: NameCarrier | null,
   createChannel?: ((name: string) => BroadcastChannelLike) | null,
-  timeoutMs = 25,
+  timeoutMs = DEFAULT_CID_PROBE_TIMEOUT_MS,
 ): Promise<ClientIdResolution> {
   const { st, win, stored, nameCid } = resolveEnv(storage, winObj);
   const makeCh = createChannel === undefined

@@ -407,6 +407,7 @@ export function initInput(
   };
   const onKey = (ev: KeyboardEvent) => {
     const c = ev.code, down = ev.type[3] === 'd';
+    if (!down && navSwallowed.delete(c)) { pd(ev); return; }
     if (down && isModalOpen() && ev.key === 'Escape') { pd(ev); closeModal(); return; }
     if (isBlocked()) return;
     if (down) {
@@ -429,7 +430,6 @@ export function initInput(
       emitKey(id, code, true, ev);
       return;
     }
-    if (navSwallowed.delete(c)) { pd(ev); return; }
     const id = fId(), code = codeToEvdev(c);
     if (!code || id == null || !downSet.has(code)) return;
     if (!isImeKey(ev)) pd(ev);

@@ -17,9 +17,10 @@ import {
   sessionOnControl, sessionOnOpen, sessionSyncCodec,
 } from '../core/session.ts';
 import {
-  buildWsCleanHash, buildWsLaunchUrl, CID_CHANNEL_NAME, CLIENT_ID_STORAGE_KEY,
-  computeVisibleWorkspaceIds, countPeerViewers, countWindowsInWs, getOrCreateClientId,
-  isTileEvicted, pickNextFreeWorkspace, resolveClientIdWithBroadcast, WIN_CID_PREFIX,
+  buildWsCleanHash, buildWsLaunchUrl, CID_CHANNEL_NAME, clearSessionToken, CLIENT_ID_STORAGE_KEY,
+  computeVisibleWorkspaceIds, countPeerViewers, countWindowsInWs, DEFAULT_CID_PROBE_TIMEOUT_MS,
+  getOrCreateClientId, isTileEvicted, pickNextFreeWorkspace, readSessionToken,
+  resolveClientIdWithBroadcast, SESSION_TOKEN_STORAGE_KEY, WIN_CID_PREFIX, writeSessionToken,
   type BroadcastChannelLike, type NameCarrier, type SimpleStorage,
 } from '../core/workspace.ts';
 import { MseDecoderPool } from '../platform/decoder_mse.ts';
@@ -63,13 +64,18 @@ const makeLayout = (
   ...(wsViewers !== undefined ? { wsViewers } : {}),
 });
 
-const makeMockStorage = (initial: Record<string, string> = {}): SimpleStorage & { data: Map<string, string> } => {
+const makeMockStorage = (
+  initial: Record<string, string> = {},
+  withRemove = true,
+): SimpleStorage & { data: Map<string, string> } => {
   const data = new Map(Object.entries(initial));
-  return {
+  const st: SimpleStorage & { data: Map<string, string> } = {
     data,
     getItem: (k) => data.get(k) ?? null,
     setItem: (k, v) => { data.set(k, v); },
   };
+  if (withRemove) st.removeItem = (k) => { data.delete(k); };
+  return st;
 };
 
 function makeBroadcastHub() {
@@ -551,6 +557,72 @@ test('workspace: getOrCreateClientId & resolveClientIdWithBroadcast separate Dup
   assert.equal(isValidClientId(rThrowEnv.cid), true);
 });
 
+test('workspace P0-3: sessionStorage aq_tok helpers & 100ms BroadcastChannel default timeout for slow Duplicate Tab', async () => {
+  assert.equal(SESSION_TOKEN_STORAGE_KEY, 'aq_tok');
+  assert.equal(DEFAULT_CID_PROBE_TIMEOUT_MS, 100);
+
+  // 1. read/write/clear with standard removeItem
+  const st = makeMockStorage();
+  assert.equal(readSessionToken(st), null);
+  writeSessionToken('  0123456789abcdef0123456789abcdef  ', st);
+  assert.equal(st.data.get('aq_tok'), '0123456789abcdef0123456789abcdef');
+  assert.equal(readSessionToken(st), '0123456789abcdef0123456789abcdef');
+  clearSessionToken(st);
+  assert.equal(st.data.has('aq_tok'), false);
+  assert.equal(readSessionToken(st), null);
+
+  // 2. clearSessionToken falls back cleanly when removeItem is absent
+  const stNoRm = makeMockStorage({}, false);
+  writeSessionToken('deadbeefdeadbeefdeadbeefdeadbeef', stNoRm);
+  assert.equal(readSessionToken(stNoRm), 'deadbeefdeadbeefdeadbeefdeadbeef');
+  clearSessionToken(stNoRm);
+  assert.equal(readSessionToken(stNoRm), null);
+
+  // 3. Rejects empty / whitespace tokens and handles null / throwing storage defensively
+  writeSessionToken('', st);
+  writeSessionToken('   ', st);
+  writeSessionToken('bad token', st);
+  assert.equal(readSessionToken(st), null);
+  assert.equal(readSessionToken(makeMockStorage({ aq_tok: 'bad token' })), null);
+  assert.equal(readSessionToken(null), null);
+  writeSessionToken('0123456789abcdef0123456789abcdef', null);
+  clearSessionToken(null);
+  const throwSt: SimpleStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+    removeItem() { throw new Error('SecurityError'); },
+  };
+  assert.equal(readSessionToken(throwSt), null);
+  assert.doesNotThrow(() => writeSessionToken('0123456789abcdef0123456789abcdef', throwSt));
+  assert.doesNotThrow(() => clearSessionToken(throwSt));
+
+  // 4. Default 100ms timeout catches a busy Tab 1 that takes ~40ms to reply (would fail under old 25ms)
+  const slowChannels = new Set<any>();
+  class SlowPeerCh implements BroadcastChannelLike {
+    onmessage: ((ev: { data: any }) => void) | null = null;
+    closed = false;
+    constructor() { slowChannels.add(this); }
+    postMessage(msg: any) {
+      if (this.closed) return;
+      const peers = [...slowChannels];
+      setTimeout(() => {
+        for (const p of peers) if (p !== this && !p.closed && p.onmessage) p.onmessage({ data: structuredClone(msg) });
+      }, 20); // 20ms each way = ~40ms RTT (> old 25ms, < new 100ms)
+    }
+    close() { this.closed = true; slowChannels.delete(this); }
+  }
+  const st1 = makeMockStorage();
+  const win1: NameCarrier = { name: '' };
+  const tab1 = await resolveClientIdWithBroadcast(st1, win1, () => new SlowPeerCh());
+  const stDup = makeMockStorage({ [CLIENT_ID_STORAGE_KEY]: tab1.cid });
+  const winDup: NameCarrier = { name: WIN_CID_PREFIX + tab1.cid };
+  const tabDup = await resolveClientIdWithBroadcast(stDup, winDup, () => new SlowPeerCh());
+  assert.equal(tabDup.wasDuplicate, true, '40ms peer reply must still be caught within default 100ms probe');
+  assert.notEqual(tabDup.cid, tab1.cid);
+  tabDup.close();
+  tab1.close();
+});
+
 // ---------------------------------------------------------------------------
 // 5. Workspace Pill Visibility, Peer Viewers, Next Free WS & Eviction Helpers
 // ---------------------------------------------------------------------------
@@ -744,7 +816,79 @@ test('dom_input v1.3: Alt+Shift+1..9 switches WS, Ctrl+Alt+Shift+1..9 moves WS, 
     assert.deepEqual(switchCalls, [1, 9]);
     blocked = false;
 
-    // 6. Per-column .ev evicted overlay clicks leak ZERO pointer events to canvas/Linux app
+    // 6. P1-1 regression: switching into empty WS (#em sets isBlocked()=true) MUST still clear navSwallowed
+    //    on keyup AND must NOT double-trigger a secondary window keydown fallback (via defaultPrevented)!
+    let fallbackCalls = 0;
+    const prevSwitch = switchCalls.length;
+    const prevMove = moveCalls.length;
+    const sentP1: any[] = [];
+    let blockedP1 = false;
+    const swP1: number[] = [];
+    const mvP1: number[] = [];
+    const fakeWin2 = new FakeTarget() as any;
+    fakeWin2.isSecureContext = false;
+    fakeWin2.innerWidth = 1280;
+    fakeWin2.innerHeight = 800;
+    g.window = fakeWin2;
+    const domP1b = await import('../platform/dom_input.ts?ws4_p1=1');
+    domP1b.initInput(
+      (m) => sentP1.push(m),
+      lay,
+      () => {},
+      () => blockedP1,
+      () => {},
+      () => {},
+      wsEl as any,
+      new FakeEl('textarea') as any,
+      new FakeEl('div') as any,
+      () => {},
+      (ws) => { domP1b.releaseAllKeys(); blockedP1 = true; swP1.push(ws); },
+      (ws) => { domP1b.releaseAllKeys(); blockedP1 = true; mvP1.push(ws); },
+    );
+    fakeWin2.addEventListener('keydown', (e: any) => {
+      if (e.defaultPrevented) return;
+      if (blockedP1 && e.altKey && e.shiftKey && /^Digit([1-9])$/.test(e.code)) fallbackCalls++;
+    });
+    const fireKey2 = (type: 'keydown' | 'keyup', props: Record<string, any>) => {
+      const ev = {
+        type, key: '2', code: 'Digit2', altKey: false, shiftKey: false, ctrlKey: false, metaKey: false,
+        repeat: false, isComposing: false, keyCode: 50, timeStamp: 10, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        getModifierState: () => false,
+        ...props,
+      };
+      fakeWin2.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    // Alt+Shift+Digit2 transitions into empty WS (blockedP1 flips false -> true during onSwitchWs!)
+    assert.equal(fireKey2('keydown', { code: 'Digit2', key: '@', altKey: true, shiftKey: true }), true);
+    assert.equal(blockedP1, true);
+    assert.deepEqual(swP1, [2]);
+    assert.equal(fallbackCalls, 0, 'main.ts fallback must not double-handle defaultPrevented event');
+    // Releasing Digit2 while blockedP1===true MUST still clear navSwallowed!
+    assert.equal(fireKey2('keyup', { code: 'Digit2', key: '@', altKey: true, shiftKey: true }), true);
+    assert.equal(sentP1.length, 0);
+    // Returning to non-empty WS and typing normal '2' sends BOTH keydown AND keyup (no stuck key!)
+    blockedP1 = false;
+    assert.equal(fireKey2('keydown', { code: 'Digit2', key: '2' }), true);
+    assert.equal(fireKey2('keyup', { code: 'Digit2', key: '2' }), true);
+    assert.deepEqual(sentP1.map((m) => [m.code, m.down]), [[3, true], [3, false]]);
+
+    // Same for Ctrl+Alt+Shift+Digit3 moving last window out -> blockedP1 flips true -> keyup still clears navSwallowed
+    sentP1.length = 0;
+    assert.equal(fireKey2('keydown', { code: 'Digit3', key: '#', ctrlKey: true, altKey: true, shiftKey: true }), true);
+    assert.equal(blockedP1, true);
+    assert.deepEqual(mvP1, [3]);
+    assert.equal(fireKey2('keyup', { code: 'Digit3', key: '#', ctrlKey: true, altKey: true, shiftKey: true }), true);
+    blockedP1 = false;
+    assert.equal(fireKey2('keydown', { code: 'Digit3', key: '3' }), true);
+    assert.equal(fireKey2('keyup', { code: 'Digit3', key: '3' }), true);
+    assert.deepEqual(sentP1.map((m) => [m.code, m.down]), [[4, true], [4, false]]);
+    assert.equal(switchCalls.length, prevSwitch);
+    assert.equal(moveCalls.length, prevMove);
+    g.window = fakeWin;
+
+    // 7. Per-column .ev evicted overlay clicks leak ZERO pointer events to canvas/Linux app
     sent.length = 0;
     wsEl.dispatchEvent({
       type: 'pointerdown', target: evOverlay, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1,
@@ -877,6 +1021,8 @@ test('v1.3 wiring: package.json, spec, template.html, and main.ts unified worksp
   assert.match(spec, /wsViewers/);
   assert.match(spec, /move_ws/);
   assert.match(spec, /visible: \[\]/);
+  assert.match(spec, /aq_tok/);
+  assert.match(spec, /100 ms/);
   assert.match(spec, /Alt\+Shift\+Digit1\.\.Digit9/);
   assert.match(spec, /Ctrl\+Alt\+Shift\+Digit1\.\.Digit9/);
 
@@ -891,6 +1037,28 @@ test('v1.3 wiring: package.json, spec, template.html, and main.ts unified worksp
 
   const mainSrc = fs.readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
   assert.match(mainSrc, /resolveClientIdWithBroadcast\(undefined,\s*W\)/);
+  assert.match(mainSrc, /readSessionToken\(\)/);
+  assert.match(mainSrc, /writeSessionToken\(/);
+  assert.match(mainSrc, /clearSessionToken\(\)/);
+  assert.equal(mainSrc.includes('localStorage'), false, 'token must never be stored in localStorage');
+  // P0-1: onFrame filters by live colsMap.has(t.winId), not historical tileWs(t)
+  assert.match(mainSrc, /const onFrame = [\s\S]*?colsMap\.has\(t\.winId\)\) draw\(t\)/);
+  // P0-2: flushVp guards !getLatestLayout(lay) and server_hello does not call schedVp(50)
+  assert.match(mainSrc, /if \(!isOk\(\) \|\| !hasVp\(\) \|\| !getLatestLayout\(lay\)\) return;/);
+  const serverHelloBlock = mainSrc.match(/msg\.t === 'server_hello'[\s\S]*?\} else if \(msg\.t === 'layout'\)/)?.[0] ?? '';
+  assert.ok(serverHelloBlock.length > 0);
+  assert.equal(serverHelloBlock.includes('schedVp'), false, 'server_hello must not send premature viewport before initial layout');
+  // P1-1: global keydown fallback checks e.defaultPrevented
+  assert.match(mainSrc, /on\(W,\s*'keydown',\s*\(e: KeyboardEvent\) => \{\s*if \(e\.defaultPrevented\) return;/);
+  // P1-4: empty WS switch blurs server focus; Move window here tracks pendingFocusWinId
+  assert.match(mainSrc, /else if \(prevFid != null\) wc\(prevFid,\s*'focus',\s*\{\s*focused:\s*false\s*\}\)/);
+  assert.match(mainSrc, /if \(targetWs === myWs\) pendingFocusWinId = winId;/);
+  // P1-5: tearOffWin opens popup BEFORE moveWinToWs
+  assert.match(mainSrc, /const tearOffWin = [\s\S]*?if \(!openWsPopup\(targetWs\)\) return;\s*moveWinToWs\(winId,\s*targetWs\);/);
+  // P2-1 & P2-2: evTm 250ms/1500ms wake-up gating and renderMoveWs syncLockUi()
+  assert.match(mainSrc, /lay\._wins\.size > 4 && \(getLatestLayout\(lay\)\?\.streams\.length \?\? 0\) > 0 \? 250 : 1500/);
+  assert.match(mainSrc, /hideSwitch\(\); moveWinToWs\(id, k\); syncLockUi\(\); focusIme\(\);/);
+  assert.match(mainSrc, /hideSwitch\(\); tearOffWin\(id\); syncLockUi\(\); focusIme\(\);/);
   assert.match(mainSrc, /buildWsLaunchUrl\(L\.origin,\s*L\.pathname,\s*tok,\s*targetWs,\s*forceMse\)/);
   assert.match(mainSrc, /buildWsLaunchUrl\(L\.origin,\s*L\.pathname,\s*tok,\s*'auto',\s*forceMse\)/);
   assert.match(mainSrc, /pickNextFreeWorkspace\(/);

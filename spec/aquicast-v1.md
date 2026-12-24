@@ -447,7 +447,7 @@ Aquicast v1.3 introduces a unified Hyprland-style multi-workspace model (`1..9`)
      "vw": 1280, "vh": 800, "dpr": 1.5
    }
    ```
-   - `clientId` (`string`, optional): matches `^[0-9a-f]{16,32}$`. When browser `sessionStorage` and `window.name` both hold the same `clientId` (same-tab reload OR Chrome "Duplicate Tab"), clients perform a fast (`~25 ms`) `BroadcastChannel("aq_cid_v1")` claim probe (`{t: "probe", cid}` → `{t: "in_use", cid}`). If a live peer tab replies, the duplicate tab mints a fresh `clientId` and resets its initial `ws` request to `0` (`auto`) instead of superseding the original tab.
+   - `clientId` (`string`, optional): matches `^[0-9a-f]{16,32}$`. When browser `sessionStorage` and `window.name` both hold the same `clientId` (same-tab reload OR Chrome "Duplicate Tab"), clients perform a fast (`~100 ms`) `BroadcastChannel("aq_cid_v1")` claim probe (`{t: "probe", cid}` → `{t: "in_use", cid}`). Fresh tabs and `+WS` popups (`window.name === ""`) skip the probe with 0 ms delay. If a live peer tab replies, the duplicate tab resolves immediately, mints a fresh `clientId`, and resets its initial `ws` request to `0` (`auto`) instead of superseding the original tab.
    - `mode`: `"workspace"`.
    - `ws` (`integer`, optional; `0..9`): `0` requests auto-assignment of the lowest workspace `1..9` not currently viewed by another online session; `1..9` binds directly to workspace `ws`.
 3. **Collaborative viewing & `layout` additions** (Emitter → Client):
@@ -476,7 +476,7 @@ Aquicast v1.3 introduces a unified Hyprland-style multi-workspace model (`1..9`)
 7. **URL Fragment Launch Semantics (`#token=<32hex>&ws=<1..9|auto>&mse=1`)**:
    - Plain `#token=<32hex>` (no `ws=`) or `#token=<32hex>&ws=auto` sends `ws: 0` in `client_hello`, so opening multiple tabs with the same URL automatically assigns distinct free workspaces (`WS 1`, `WS 2`, ...).
    - `#token=<32hex>&ws=<1..9>` sends `ws: <1..9>` in `client_hello`.
-   - Clients extract `token` into memory and immediately strip `token=` via `history.replaceState`, keeping `#ws=<assignedWs>` (and `&mse=1` if active) so reloads stay on the same workspace without leaking tokens. Legacy `#win=...` parameters are ignored and stripped gracefully.
+   - Clients extract `token` into memory, cache it strictly in tab-scoped `sessionStorage["aq_tok"]` (NEVER `localStorage`, NEVER URL query strings, NEVER `window.name`; cleared immediately on `4001` auth failure), and immediately strip `token=` via `history.replaceState`, keeping `#ws=<assignedWs>` (and `&mse=1` if active). This allows seamless F5 reload on the same workspace and Chrome "Duplicate Tab" auto-workspace assignment without leaking tokens in URL history or across closed browser sessions. Legacy `#win=...` parameters are ignored and stripped gracefully.
 8. **Workspace Strip & Keyboard Shortcuts**:
    - The top bar always displays workspace pills `1` `2` `3` `4`, plus dynamically displays any workspace `5..9` that is active, has `>= 1` window, or is viewed by another peer browser, followed by `+WS`.
    - `Alt+Shift+Digit1..Digit9` (matched via `KeyboardEvent.code`, `!ctrlKey && !metaKey`) switches the current browser window to `WS 1..9`.

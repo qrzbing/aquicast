@@ -20,8 +20,9 @@ import {
   sessionSyncCodec, sessionTick,
 } from './core/session.ts';
 import {
-  buildWsCleanHash, buildWsLaunchUrl, computeVisibleWorkspaceIds, countPeerViewers,
-  countWindowsInWs, isTileEvicted, pickNextFreeWorkspace, resolveClientIdWithBroadcast,
+  buildWsCleanHash, buildWsLaunchUrl, clearSessionToken, computeVisibleWorkspaceIds, countPeerViewers,
+  countWindowsInWs, isTileEvicted, pickNextFreeWorkspace, readSessionToken,
+  resolveClientIdWithBroadcast, writeSessionToken,
 } from './core/workspace.ts';
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
@@ -50,15 +51,16 @@ let cid = '', requestedWs = typeof initFrag.ws === 'number' ? initFrag.ws : 0;
 let myWs = requestedWs >= MIN_WORKSPACE ? requestedWs : DEFAULT_WORKSPACE;
 lay._wsFilter = myWs;
 
-let ws: WebSocket | null = null, tok = initFrag.token || '', profs: string[] = [], mode = '';
+let ws: WebSocket | null = null, tok = initFrag.token || readSessionToken() || '', profs: string[] = [], mode = '';
 let dec: DecoderPool | null = null;
 let vpTm: any = 0, ntTm: any = 0, evTm: any = 0, lastVpKey = '', lastWsBarKey = '', prevEff = 1, lastWheelAt = 0;
 const lastSentVis = new Set<number>(), evictedSet = new Set<number>();
 let appList: AppListMsg | null = null, appReq = false, launchPend = false;
 let launchMsg = '', launchOk: boolean | null = null;
-let moveWinId: number | null = null;
+let moveWinId: number | null = null, pendingFocusWinId = 0;
 const launching = new Map<string, any>();
 
+if (initFrag.token) writeSessionToken(initFrag.token);
 if (initFrag.token || /(?:^|[#&])(token|win)=/.test(L.hash)) {
   history.replaceState(null, '', L.pathname + L.search + initFrag.cleanHash);
 }
@@ -94,7 +96,7 @@ const hud = () => {
 // Dynamic viewport reporting (always includes visible[] including [] on empty WS + ws: myWs)
 const flushVp = () => {
   vpTm = 0;
-  if (!isOk() || !hasVp()) return;
+  if (!isOk() || !hasVp() || !getLatestLayout(lay)) return;
   const v = vp();
   if (v.w < 1 || v.h < 1) return;
   const dpr = W.devicePixelRatio || 1;
@@ -106,8 +108,9 @@ const flushVp = () => {
   lastSentVis.clear();
   for (const id of visible) lastSentVis.add(id);
   send({ t: 'viewport', w: v.w, h: v.h, dpr, cols, visible, mode: 'workspace', ws: myWs });
-  clearTimeout(evTm);
+  clearTimeout(evTm); evTm = 0;
   if (visible.some((id) => isTileEvicted(getTile(lay, id)))) {
+    const delay = lay._wins.size > 4 && (getLatestLayout(lay)?.streams.length ?? 0) > 0 ? 250 : 1500;
     evTm = setTimeout(() => {
       evTm = 0;
       let ch = false;
@@ -115,7 +118,7 @@ const flushVp = () => {
         if (isTileEvicted(getTile(lay, id)) && !evictedSet.has(id)) evictedSet.add(id), ch = true;
       }
       if (ch) syncLockUi();
-    }, 250);
+    }, delay);
   }
 };
 const schedVp = (ms: number) => { clearTimeout(vpTm); vpTm = setTimeout(flushVp, ms); };
@@ -130,10 +133,11 @@ const notify = (msg: string, kind: '' | 'ok' | 'er' = '', ms = 2500) => {
   if (ms > 0) ntTm = setTimeout(() => { ntEl.hidden = true; }, ms);
 };
 
-const openWsPopup = (targetWs: 'auto' | number) => {
+const openWsPopup = (targetWs: 'auto' | number): boolean => {
   const url = buildWsLaunchUrl(L.origin, L.pathname, tok, targetWs, forceMse);
   const w = W.open(url, '_blank', 'popup,width=1280,height=800');
   if (!w) notify('Popup blocked — allow popups or copy New-WS URL', 'er', 3500);
+  return !!w;
 };
 
 const copyNewWsUrl = async () => {
@@ -156,6 +160,7 @@ const copyNewWsUrl = async () => {
 const moveWinToWs = (winId: number, targetWs: number) => {
   if (!isValidWorkspace(targetWs) || !lay._wins.has(winId)) return;
   if (lay._wins.get(winId)!.ws === targetWs) return;
+  if (targetWs === myWs) pendingFocusWinId = winId;
   if (getFocusedWinId(lay) === winId) {
     exitPointerLock();
     blurIme(winId);
@@ -168,8 +173,8 @@ const moveWinToWs = (winId: number, targetWs: number) => {
 const tearOffWin = (winId: number) => {
   if (!lay._wins.has(winId)) return;
   const targetWs = pickNextFreeWorkspace(myWs, lay._wins.values(), lay._wsViewers);
+  if (!openWsPopup(targetWs)) return;
   moveWinToWs(winId, targetWs);
-  openWsPopup(targetWs);
 };
 
 // Shared launcher panel for empty workspace (#em) and '+' drawer overlay (#dr)
@@ -329,10 +334,10 @@ const renderMoveWs = () => {
     b.append(mk('span', '', `WS ${k}`));
     if (isCur) b.append(mk('span', 'tag cur', `${cnt}`));
     else if (cnt > 0) b.append(mk('span', 'tag', `${cnt}`));
-    b.onclick = () => { hideSwitch(); moveWinToWs(id, k); focusIme(); };
+    b.onclick = () => { hideSwitch(); moveWinToWs(id, k); syncLockUi(); focusIme(); };
     grid.append(b);
   }
-  btn(acts, 'Pop out to new WS ↗', () => { hideSwitch(); tearOffWin(id); focusIme(); });
+  btn(acts, 'Pop out to new WS ↗', () => { hideSwitch(); tearOffWin(id); syncLockUi(); focusIme(); });
   pnl.append(row, grid, acts);
   swEl.append(pnl);
 };
@@ -483,6 +488,7 @@ const switchWorkspace = (targetWs: number, updateHash = true) => {
   blurIme(prevFid);
   releaseAllKeys(prevFid);
   hideSwitch();
+  pendingFocusWinId = 0;
   evictedSet.clear();
   clearTimeout(evTm); evTm = 0;
   myWs = targetWs;
@@ -499,6 +505,7 @@ const switchWorkspace = (targetWs: number, updateHash = true) => {
   syncView();
   const nextFid = getFocusedWinId(lay);
   if (nextFid != null) wc(nextFid, 'focus', { focused: true });
+  else if (prevFid != null) wc(prevFid, 'focus', { focused: false });
   clearTimeout(vpTm);
   flushVp();
   if (nextFid != null) focusIme();
@@ -578,6 +585,7 @@ on(tabsEl, 'wheel', (e: WheelEvent) => {
 on(drEl, 'click', (e: MouseEvent) => { if (e.target === drEl) closeDrawer(); });
 on(swEl, 'click', (e: MouseEvent) => { if (e.target === swEl) closeSwitch(); });
 on(W, 'keydown', (e: KeyboardEvent) => {
+  if (e.defaultPrevented) return;
   if (!drEl.hidden && e.key === 'Escape') pd(e), closeDrawer();
   else if (!swEl.hidden && e.key === 'Escape') pd(e), closeSwitch();
   else if (!emEl.hidden && au.hidden && drEl.hidden && swEl.hidden && limEl.hidden && !isModalOpen()) {
@@ -592,7 +600,7 @@ on(W, 'keydown', (e: KeyboardEvent) => {
 const onFrame = (sid: number, f: FrameSource, ptsUs: number) => {
   uploadFrame(sid, f);
   resolveLayoutForFrame(lay, sid, ptsUs)?.tiles.forEach((t) => {
-    if (t.streamId === sid && tileWs(t) === myWs) draw(t);
+    if (t.streamId === sid && colsMap.has(t.winId)) draw(t);
   });
 };
 const onKey = (sid: number, r: string) => send(sessionRequestKeyframe(sess, sid, r, now()));
@@ -626,8 +634,9 @@ const connect = () => {
       const msg = parseServerMessage(ev.data);
       if (!msg) return;
       send(sessionOnControl(sess, msg, t0).reply);
+      if (msg.t === 'error' && msg.code === WS_CLOSE_AUTH_FAILED) clearSessionToken();
       if (msg.t === 'server_hello' && isOk()) {
-        clrApps(); lastVpKey = ''; lastSentVis.clear(); evictedSet.clear(); clearTimeout(evTm); evTm = 0;
+        clrApps(); lastVpKey = ''; lastSentVis.clear(); evictedSet.clear(); pendingFocusWinId = 0; clearTimeout(evTm); evTm = 0;
         const assignedWs = sess._ws || (requestedWs >= MIN_WORKSPACE ? requestedWs : DEFAULT_WORKSPACE);
         myWs = assignedWs;
         requestedWs = assignedWs;
@@ -637,7 +646,6 @@ const connect = () => {
         if (hasLauncher() && !getOrderedWindows(lay).length) reqApps();
         syncView();
         if (lay._wins.size) focusIme();
-        schedVp(50);
       } else if (msg.t === 'layout') {
         if (msg.streams.length) {
           const prevP = sess._profile;
@@ -645,23 +653,45 @@ const connect = () => {
           if (sess._profile !== prevP) hud();
         }
         const v = vp(), prevN = getOrderedWindows(lay).length, prevVis = visKey(v), prevFid = getFocusedWinId(lay);
+        const prevStreamed = new Set<number>();
+        for (const id of getVisibleWinIds(lay, v)) {
+          if (!isTileEvicted(getTile(lay, id))) prevStreamed.add(id);
+        }
         const added = commitLayout(lay, msg, v);
+        let focusNowId: number | null = null;
+        if (pendingFocusWinId > 0) {
+          const pf = lay._wins.get(pendingFocusWinId);
+          if (!pf) pendingFocusWinId = 0;
+          else if (pf.ws === myWs) {
+            focusNowId = pendingFocusWinId;
+            pendingFocusWinId = 0;
+            focusWindow(lay, focusNowId, v);
+          }
+        }
         const nextFid = getFocusedWinId(lay);
         if (prevFid != null && prevFid !== nextFid) { blurIme(prevFid); releaseAllKeys(prevFid); }
         dec!.sync(msg.streams);
         syncColumnsDom();
-        const curVisSet = new Set(getVisibleWinIds(lay, v));
+        const curVisIds = getVisibleWinIds(lay, v);
+        const curVisSet = new Set(curVisIds);
+        let newlyCulled = false;
         evictedSet.clear();
         for (const t of msg.tiles) {
           if (tileWs(t) === myWs) {
             draw(t);
-            if (curVisSet.has(t.winId) && lastSentVis.has(t.winId) && isTileEvicted(t)) evictedSet.add(t.winId);
+            if (curVisSet.has(t.winId) && isTileEvicted(t)) {
+              if (lastSentVis.has(t.winId) && lay._wins.size > 4 && msg.streams.length > 0) evictedSet.add(t.winId);
+              if (prevStreamed.has(t.winId)) newlyCulled = true;
+            }
           }
         }
-        if ([...curVisSet].every((id) => !isTileEvicted(getTile(lay, id)))) { clearTimeout(evTm); evTm = 0; }
+        const hasCulledVis = curVisIds.some((id) => isTileEvicted(getTile(lay, id)));
+        if (!hasCulledVis) { clearTimeout(evTm); evTm = 0; }
         const curN = getOrderedWindows(lay).length;
         const addedHere = added.filter((id) => (lay._wins.get(id)?.ws ?? DEFAULT_WORKSPACE) === myWs);
-        if (addedHere.length) {
+        if (focusNowId != null) {
+          wc(focusNowId, 'focus', { focused: true });
+        } else if (addedHere.length) {
           if (nextFid != null && !msg.tiles.find((t) => t.winId === nextFid)?.focused) wc(nextFid, 'focus', { focused: true });
           if (!drEl.hidden && launchPend) closeDrawer();
           launchPend = false;
@@ -669,8 +699,13 @@ const connect = () => {
         if (!curN && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         syncView();
         if (curN && (!prevN || prevFid !== nextFid)) focusIme();
-        if (!lastVpKey) { clearTimeout(vpTm); flushVp(); }
-        else if (visKey() !== prevVis || addedHere.length || prevN !== curN) schedVp(50);
+        const curVis = visKey(v);
+        if (!lastVpKey || focusNowId != null || (prevN === 0 && curN > 0) || newlyCulled || (hasCulledVis && curVis !== prevVis)) {
+          clearTimeout(vpTm);
+          flushVp();
+        } else if (curVis !== prevVis || addedHere.length || prevN !== curN) {
+          schedVp(50);
+        }
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
       } else if (msg.t === 'app_list') {
@@ -704,14 +739,14 @@ const connect = () => {
     const prevFatal = sess._closeCode;
     const c = ev.code >= WS_CLOSE_AUTH_FAILED ? ev.code : (prevFatal >= WS_CLOSE_AUTH_FAILED ? prevFatal : ev.code);
     ws = null; clearTimeout(vpTm); vpTm = 0; clearTimeout(evTm); evTm = 0; lastVpKey = ''; lastWsBarKey = '';
-    lastSentVis.clear(); evictedSet.clear();
+    lastSentVis.clear(); evictedSet.clear(); pendingFocusWinId = 0;
     launching.forEach((id) => clearTimeout(id)); launching.clear();
     clrApps(); resetUi();
     blurIme(); releaseAllKeys(); dec?.closeAll();
     tx(trEl, ''); colsMap.clear(); evMap.clear(); tx(tabsEl, ''); tabMap.clear();
     resetLayout(lay); emEl.hidden = true; hideSwitch(); closeDrawer();
     sessionOnClose(sess, c, ev.reason); syncView(); hud();
-    if (c === WS_CLOSE_AUTH_FAILED) showAuth('Auth');
+    if (c === WS_CLOSE_AUTH_FAILED) { clearSessionToken(); tok = ''; showAuth('Auth'); }
     else if (c === WS_CLOSE_MAX_CLIENTS) showLimit();
     else if (c < WS_CLOSE_AUTH_FAILED) setTimeout(() => !ws && connect(), 2000);
   };
@@ -791,6 +826,7 @@ on(W, 'hashchange', () => {
   }
   if (f.token) {
     tok = f.token;
+    writeSessionToken(tok);
     if (typeof f.ws === 'number') {
       requestedWs = f.ws;
       myWs = f.ws;
@@ -805,7 +841,7 @@ on(W, 'hashchange', () => {
   }
   if (typeof f.ws === 'number') switchWorkspace(f.ws, false);
 });
-on(fm, 'submit', (e: Event) => { pd(e); tok = at.value.trim(); at.value = ''; connect(); });
+on(fm, 'submit', (e: Event) => { pd(e); tok = at.value.trim(); at.value = ''; if (tok) writeSessionToken(tok); connect(); });
 
 setInterval(() => {
   const t = sessionTick(sess, now());
@@ -823,7 +859,15 @@ setInterval(() => {
   ]);
   cid = cidRes.cid;
   on(W, 'pagehide', () => cidRes.close());
-  if (cidRes.wasDuplicate) requestedWs = 0;
+  if (cidRes.wasDuplicate) {
+    requestedWs = 0;
+    myWs = DEFAULT_WORKSPACE;
+    lay._wsFilter = myWs;
+    const clean = buildWsCleanHash(null, hashMse);
+    if (L.hash !== clean) history.replaceState(null, '', L.pathname + L.search + clean);
+    lastWsBarKey = '';
+    syncView();
+  }
   if (wcProfs) mode = 'WC', profs = wcProfs, dec = new WebCodecsDecoderPool(onFrame, onKey, onQ);
   else mode = 'MSE', profs = [BASELINE_PROFILE], dec = new MseDecoderPool(onFrame, onKey, onQ, removeStreamTex);
   hud(); connect();

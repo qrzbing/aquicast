@@ -1,6 +1,9 @@
-# Aquicast
+# Aquicast (Experimental)
 
-> **Oronix's lightweight per-window spatial workspace & wire protocol**
+> **Experimental — Oronix's lightweight per-window spatial workspace & wire protocol**
+
+> [!NOTE]
+> Aquicast is currently **experimental** (initial usable milestone). Protocol v1 and core multi-window streaming work end-to-end with Oronix, while edge cases (such as non-resizable fixed-buffer apps, long fanless thermal runs, and iPadOS Safari `ManagedMediaSource` field testing) are still being refined.
 
 Aquicast streams individual Linux application windows from Oronix into a multi-window WebGL2 workspace, keeping idle windows at **0 FPS / 0 kbps** while sharing one minimal wire contract (`spec/aquicast-v1.md`) across decoding backends:
 

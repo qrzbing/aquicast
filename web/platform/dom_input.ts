@@ -9,7 +9,8 @@ import { MAX_CLIPBOARD_BYTES, type ClipboardMsg, type ControlMessage, type Point
 
 const downSet = new Set<number>(), navSwallowed = new Set<string>(), MODS = [1, 4, 8, 64], BTN_MASK = [1, 4, 2, 8, 16];
 const lockedBtns = new Set<number>(), lockDenied = new Set<number>(), lockFails = new Map<number, number>();
-const LOCK_COOLDOWN_MS = 2000;
+const LOCK_COOLDOWN_MS = 2000, enc = new TextEncoder();
+const IGNORE_INPUT = /^(insertFromComposition|insertCompositionText|deleteCompositionText|insertFromPaste|insertFromDrop|deleteByCut|history)/;
 export const D = document, W = window, nav = navigator, noop = () => {};
 export const on = (el: EventTarget, ev: string, fn: (e: any) => void, opt?: AddEventListenerOptions) => el.addEventListener(ev, fn, opt);
 export const tog = (el: Element, c: string, v?: boolean) => el.classList.toggle(c, v);
@@ -21,12 +22,13 @@ export const btn = (p: Element, lb: string, fn: () => void): HTMLButtonElement =
   const b = mk('button'); tx(b, lb); b.onclick = fn; p.append(b); return b;
 };
 const cl = (v: number, m: number) => (v < 0 ? 0 : v > m ? m : v), ets = (e: Event) => e.timeStamp | 0, sp = (s: string) => s.split(' ');
+const utf8Len = (s: string) => (s ? enc.encode(s).length : 0);
 const cvElId = (t: EventTarget | null) =>
   (t as HTMLElement)?.tagName === 'CANVAS' ? ((t as HTMLElement).parentElement as any)?._id || 0 : 0;
 
 let _send: (m: ControlMessage) => void, _lay: LayoutState, _isBlocked: () => boolean = () => false, _onLock: () => void = noop;
 let imeEl: HTMLTextAreaElement, barEl: HTMLElement;
-let vMod = 0, comp = false, cSeq = 0, lastClip = '';
+let vMod = 0, comp = false, copying = false, lastTouch = false, cSeq = 0, lastClip = '';
 let lockedWinId = 0, pendingLockWinId = 0, swallowLockPid: number | null = null, swallowLockBtn = -1;
 let lockFallback = false, sawFallbackErr = false, noUnadj = false, ignoreErrs = 0, lastUnlockAt = 0;
 
@@ -34,7 +36,34 @@ const fId = () => getFocusedWinId(_lay);
 const syncMods = (z?: boolean) => { if (z) vMod = 0; MODS.forEach((m, i) => tog(barEl.children[i], 'on', !!(vMod & m))); };
 const sendKey = (winId: number, code: number, down: boolean, mods = 0, locked = -1, ts = 0) =>
   _send({ t: 'key', winId, code, down, mods, locked, ts });
+const sendIme = (commit = '', preedit = '', delBefore = 0) => {
+  const winId = fId();
+  if (winId == null || !_send) return;
+  let cursor = utf8Len(preedit);
+  if (preedit && imeEl && imeEl.value === preedit && typeof imeEl.selectionStart === 'number') {
+    cursor = cl(utf8Len(preedit.slice(0, cl(imeEl.selectionStart, preedit.length))), cursor);
+  }
+  _send({ t: 'ime', winId, commit, preedit, cursor, delBefore, delAfter: 0 });
+};
 const sendClip = (text?: string | null) => text && new Blob([text]).size <= MAX_CLIPBOARD_BYTES && _send({ t: 'clipboard', text, seq: ++cSeq });
+const placeIme = (x: number, y: number) => {
+  if (!imeEl?.style) return;
+  const iw = W.innerWidth, ih = W.innerHeight;
+  const x0 = Number.isFinite(x) ? x : 0, y0 = Number.isFinite(y) ? y : 0;
+  imeEl.style.left = Math.round(iw > 0 ? cl(x0, iw - 1) : Math.max(0, x0)) + 'px';
+  imeEl.style.top = Math.round(ih > 0 ? cl(y0, ih - 1) : Math.max(0, y0)) + 'px';
+};
+export const isTouchInput = (): boolean => lastTouch;
+export const focusIme = (force = false): void => {
+  if (!imeEl || _isBlocked() || lockedWinId > 0 || pendingLockWinId > 0 || D.hidden || fId() == null) return;
+  if (!force && lastTouch) return;
+  try { imeEl.focus?.({ preventScroll: true }); } catch {}
+};
+export const blurIme = (): void => {
+  imeEl?.blur?.();
+  if (comp) { comp = false; sendIme(''); }
+  if (imeEl) imeEl.value = '';
+};
 
 const onLockFail = (winId: number, unsupported = false) => {
   lockFallback = false;
@@ -51,9 +80,11 @@ const onLockFail = (winId: number, unsupported = false) => {
     }
   }
   _onLock();
+  focusIme();
 };
 
 const reqLock = (cv: HTMLCanvasElement, winId: number) => {
+  blurIme();
   if (!cv?.requestPointerLock) { pendingLockWinId = winId; onLockFail(winId, true); return; }
   pendingLockWinId = winId;
   const plain = () => {
@@ -122,6 +153,11 @@ export function initInput(
   wsEl: HTMLElement, ime: HTMLTextAreaElement, bar: HTMLElement, onLock: () => void = noop,
 ): void {
   _send = send; _lay = lay; _isBlocked = isBlocked; _onLock = onLock; imeEl = ime; barEl = bar;
+  comp = copying = false;
+  downSet.clear(); navSwallowed.clear();
+  if (imeEl) imeEl.value = '';
+  lastTouch = !!W.matchMedia?.('(hover: none) and (pointer: coarse)')?.matches;
+  on(D, 'pointerdown', (e: PointerEvent) => { lastTouch = e.pointerType === 'touch'; }, { capture: true });
 
   const cvId = (e: Event) => cvElId(e.target);
   const loc = (e: MouseEvent, id: number) => {
@@ -153,11 +189,13 @@ export function initInput(
     }
     lockedWinId = nextId;
     if (nextId > 0) {
+      blurIme();
       lockDenied.delete(nextId);
       lockFails.delete(nextId);
       send({ t: 'win_ctrl', winId: nextId, op: 'ptr_lock', ptrLocked: true });
     }
     _onLock();
+    if (prevId > 0 && !nextId) focusIme();
   });
 
   on(D, 'pointerlockerror', () => {
@@ -186,6 +224,7 @@ export function initInput(
     if (!id) return;
     const k = e.type.slice(7), pt = e.pointerType, touch = pt === 'touch', pid = e.pointerId;
     const op: PointerOp = k === 'cancel' ? 'up' : k === 'out' ? 'leave' : (k as PointerOp), lv = op === 'leave';
+    if (op === 'down') lastTouch = touch;
     const curLock = lockedWinId;
     if (curLock > 0 && !touch) {
       if (lv) return;
@@ -226,7 +265,7 @@ export function initInput(
       if (op === 'down' && !touch && !isBlocked()) {
         const frame = lay._wins.get(id);
         if (frame?.ptrLocked && frame.streamId > 0 && !lockDenied.has(id) && typeof (e.target as HTMLCanvasElement).requestPointerLock === 'function') {
-          pd(e); (D.activeElement as HTMLElement | null)?.blur?.(); foc(id);
+          pd(e); pendingLockWinId = id; blurIme(); (D.activeElement as HTMLElement | null)?.blur?.(); foc(id);
           swallowLockPid = pid;
           swallowLockBtn = e.button;
           reqLock(e.target as HTMLCanvasElement, id);
@@ -235,7 +274,15 @@ export function initInput(
       }
     }
     if (op === 'down') {
-      pd(e); (D.activeElement as HTMLElement | null)?.blur?.(); foc(id); cap(e.target as Element, pid);
+      pd(e);
+      if (!touch && !isBlocked() && !lockedWinId && !pendingLockWinId) {
+        if (comp) blurIme();
+        foc(id); cap(e.target as Element, pid);
+        placeIme(e.clientX, e.clientY);
+        focusIme(true);
+      } else {
+        (D.activeElement as HTMLElement | null)?.blur?.(); foc(id); cap(e.target as Element, pid);
+      }
     }
     if (lv && touch) return;
     const m: any = { t: 'pointer', winId: id, op: touch ? 'touch_' + op : op, src: touch || pt === 'ray' ? pt : 'mouse', ts: ets(e) };
@@ -264,37 +311,59 @@ export function initInput(
     send({ t: 'wheel', winId: id, ...loc(e, id), ...normalizeWheel(e.deltaX, e.deltaY, e.deltaMode), ts: ets(e) });
   }, { passive: false });
 
+  const isImeKey = (ev: KeyboardEvent) => comp || ev.isComposing || ev.key === 'Process' || ev.keyCode === 229;
   const onKey = (ev: KeyboardEvent) => {
-    if (isBlocked() || comp || ev.isComposing) return;
+    if (isBlocked()) return;
     const c = ev.code, down = ev.type[3] === 'd';
-    if (down && ev.altKey && !ev.ctrlKey && !ev.metaKey && (c === 'BracketLeft' || c === 'BracketRight')) {
-      pd(ev); navSwallowed.add(c); onNav(c === 'BracketLeft' ? -1 : 1); return;
+    if (down) {
+      if (isImeKey(ev)) return;
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (c === 'BracketLeft' || c === 'BracketRight')) {
+        pd(ev); navSwallowed.add(c); onNav(c === 'BracketLeft' ? -1 : 1); return;
+      }
+      const id = fId(), code = codeToEvdev(c);
+      if (!code || id == null) return;
+      pd(ev);
+      downSet.add(code);
+      const ms = (k: string) => !!ev.getModifierState?.(k);
+      const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
+      sendKey(id, code, true, m.mods | vMod, m.locked, ets(ev));
+      return;
     }
-    if (!down && navSwallowed.delete(c)) { pd(ev); return; }
+    if (navSwallowed.delete(c)) { pd(ev); return; }
     const id = fId(), code = codeToEvdev(c);
-    if (!code || id == null) return;
-    pd(ev);
-    const ms = (k: string) => ev.getModifierState(k);
-    down ? downSet.add(code) : downSet.delete(code);
+    if (!code || id == null || !downSet.has(code)) return;
+    if (!isImeKey(ev)) pd(ev);
+    downSet.delete(code);
+    const ms = (k: string) => !!ev.getModifierState?.(k);
     const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
-    sendKey(id, code, down, m.mods | vMod, m.locked, ets(ev));
-    if (!down && !/Shift|Control|Alt|Meta|OS/.test(c)) syncMods(true);
+    sendKey(id, code, false, m.mods | vMod, m.locked, ets(ev));
+    if (!/Shift|Control|Alt|Meta|OS/.test(c)) syncMods(true);
   };
-  on(W, 'keydown', onKey); on(W, 'keyup', onKey); on(W, 'blur', releaseAllKeys);
-  on(W, 'paste', (e: ClipboardEvent) => !isBlocked() && sendClip(e.clipboardData?.getData('text')));
+  on(W, 'keydown', onKey); on(W, 'keyup', onKey); on(W, 'blur', releaseAllKeys); on(W, 'focus', () => focusIme());
+  on(W, 'paste', (e: ClipboardEvent) => {
+    if (isBlocked()) return;
+    if (e.target === imeEl) pd(e);
+    sendClip(e.clipboardData?.getData('text'));
+  });
 
-  const sendIme = (commit = '', preedit = '', delBefore = 0) => {
-    const winId = fId();
-    if (winId != null) send({ t: 'ime', winId, commit, preedit, cursor: preedit.length, delBefore, delAfter: 0 });
-  };
   sp('start update end').forEach((k) => on(ime, 'composition' + k, (ev: CompositionEvent) => {
+    if (copying || isBlocked()) return;
     const d = ev.data || '';
-    k[0] === 's' ? (comp = true) : k[0] === 'u' ? sendIme('', d) : (comp = false, sendIme(d), ime.value = '');
+    if (k[0] === 's') comp = true;
+    else if (k[0] === 'u') { comp = true; sendIme('', d); }
+    else { comp = false; sendIme(d); ime.value = ''; }
   }));
-  on(ime, 'input', (ev: any) => !comp && (
-    /Back/.test(ev.inputType) ? sendIme('', '', 1) : ime.value && sendIme(ime.value),
-    ime.value = ''
-  ));
+  on(ime, 'input', (ev: any) => {
+    if (copying || isBlocked() || comp || ev.isComposing) return;
+    const it = ev.inputType || '';
+    if (IGNORE_INPUT.test(it)) { ime.value = ''; return; }
+    if (/Back/.test(it)) sendIme('', '', 1);
+    else if (ime.value) sendIme(ime.value);
+    ime.value = '';
+  });
+  on(ime, 'blur', () => { if (comp) { comp = false; sendIme(''); ime.value = ''; } });
+  on(ime, 'copy', (e: Event) => { if (!copying) pd(e); });
+  on(ime, 'cut', (e: Event) => { if (!copying) pd(e); });
 
   sp('Shift Ctrl Alt Super').forEach((lb, i) => btn(bar, lb, () => (vMod ^= MODS[i], syncMods())));
 }
@@ -303,6 +372,7 @@ export function releaseAllKeys(): void {
   const id = fId();
   if (id != null) downSet.forEach((c) => sendKey(id, c, false));
   downSet.clear(); navSwallowed.clear(); syncMods(true);
+  if (comp) { comp = false; sendIme(''); if (imeEl) imeEl.value = ''; }
 }
 
 export const setKeyboardLock = (a: boolean): void => {
@@ -316,9 +386,28 @@ export const pasteClipboard = async (): Promise<void> => {
   let t: string | void | null = null;
   try { t = await clp()?.readText?.(); } catch {}
   sendClip(t || prompt('Paste'));
+  focusIme();
 };
 const fbCopy = () => {
-  try { imeEl.value = lastClip; imeEl.focus(); imeEl.select(); imeEl.setSelectionRange(0, 9e9); D.execCommand('copy'); } catch {}
+  if (!imeEl) return;
+  const wasFocused = D.activeElement === imeEl;
+  if (comp) { comp = false; sendIme(''); }
+  copying = true;
+  try {
+    imeEl.value = lastClip;
+    imeEl.focus?.({ preventScroll: true });
+    imeEl.select?.();
+    imeEl.setSelectionRange?.(0, 9e9);
+    D.execCommand('copy');
+  } catch {}
   imeEl.value = '';
+  copying = false;
+  if (!wasFocused && (lastTouch || _isBlocked() || lockedWinId > 0)) imeEl.blur?.();
+  else focusIme();
 };
-export const copyClipboard = (): void => { if (lastClip) wt(lastClip)?.catch?.(fbCopy) || fbCopy(); };
+export const copyClipboard = (): void => {
+  if (!lastClip) { focusIme(); return; }
+  const p = wt(lastClip);
+  if (p?.then) p.then(() => focusIme(), fbCopy);
+  else fbCopy();
+};

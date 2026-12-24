@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "protocolMajor": 1,
   "version": "1.1.0",
-  "sha256": "ee9e00093b5dd2ed533c2be66482cc8891ae3909a6b5308bbf756e7b2a9c409b",
-  "size": 34135,
+  "sha256": "9b9fe924fb1c939a7a0833c9aa547fc4c892a17bff7d477d18672ee36d620baa",
+  "size": 36189,
   "url": "https://raw.githubusercontent.com/qrzbing/aquicast/main/web/dist/index.html",
   "updatedAt": "2026-12-24"
 }

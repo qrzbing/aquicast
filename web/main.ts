@@ -18,9 +18,9 @@ import {
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
-  btn, clearPointerLockState, copyClipboard, D, exitPointerLock, getLockedWinId, initInput,
-  isPointerLockDenied, mk, nav, noop, on, onRemoteClipboard, pasteClipboard, pd, releaseAllKeys,
-  requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
+  blurIme, btn, clearPointerLockState, copyClipboard, D, exitPointerLock, focusIme, getLockedWinId,
+  initInput, isPointerLockDenied, isTouchInput, mk, nav, noop, on, onRemoteClipboard, pasteClipboard,
+  pd, releaseAllKeys, requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
 } from './platform/dom_input.ts';
 import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
@@ -181,17 +181,20 @@ const syncLockUi = () => {
   plEl.hidden = !(want && !isLocked && !isPointerLockDenied(fid!) && !isInputBlocked());
 };
 
-const closeDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); };
+const closeDrawer = () => {
+  drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); focusIme();
+};
 const openDrawer = () => {
-  exitPointerLock(); releaseAllKeys();
   drEl.hidden = false; tog(bApp, 'on', true);
+  blurIme(); exitPointerLock(); releaseAllKeys();
   syncLockUi();
   if (isOk() && hasLauncher()) reqApps();
   drPanel._upd(); drPanel._foc();
 };
 const showAuth = (err?: unknown) => {
-  exitPointerLock(); closeDrawer(); releaseAllKeys();
-  tx(ae, typeof err === 'string' ? err : ''); au.hidden = false; syncLockUi(); at.focus();
+  tx(ae, typeof err === 'string' ? err : ''); au.hidden = false;
+  blurIme(); exitPointerLock(); closeDrawer(); releaseAllKeys();
+  syncLockUi(); at.focus();
 };
 
 const syncView = () => {
@@ -223,7 +226,7 @@ const syncView = () => {
   // 0-window empty state (never leave #w solid black when connected with 0 windows)
   const showEmpty = isOk() && !lay._wins.size;
   emEl.hidden = !showEmpty;
-  if (showEmpty) emPanel._upd();
+  if (showEmpty) { blurIme(); emPanel._upd(); }
   syncLockUi();
 };
 
@@ -235,6 +238,7 @@ const focWin = (winId: number) => {
   syncView();
   wc(winId, 'focus', { focused: true });
   if (getVisibleWinIds(lay, v).join(',') !== prevVis) schedVp(50);
+  focusIme();
 };
 
 const stepScroll = (dir: number) => {
@@ -252,6 +256,7 @@ const stepScroll = (dir: number) => {
   }
   syncView();
   schedVp(50);
+  focusIme();
 };
 
 const stepFocus = (dir: number) => {
@@ -338,6 +343,7 @@ const connect = () => {
         }
         if (!lay._wins.size && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         syncView();
+        if (!prevN && lay._wins.size) focusIme();
         if (getVisibleWinIds(lay, vp()).join(',') !== prevVis || added.length || prevN !== lay._wins.size) schedVp(50);
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
@@ -374,10 +380,10 @@ const connect = () => {
     launching.forEach((id) => clearTimeout(id)); launching.clear();
     appList = null; appReq = false; launchPend = false; launchMsg = ''; launchOk = null;
     exitPointerLock(); clearPointerLockState();
-    releaseAllKeys(); dec?.closeAll();
+    blurIme(); releaseAllKeys(); dec?.closeAll();
     tx(trEl, ''); colsMap.clear(); tx(tabsEl, ''); tabMap.clear();
-    emEl.hidden = true; closeDrawer();
-    resetLayout(lay); sessionOnClose(sess, c, ev.reason); syncLockUi(); hud();
+    resetLayout(lay); emEl.hidden = true; closeDrawer();
+    sessionOnClose(sess, c, ev.reason); syncLockUi(); hud();
     if (c === WS_CLOSE_AUTH_FAILED) showAuth('Auth');
     else if (c < WS_CLOSE_AUTH_FAILED) setTimeout(() => !ws && connect(), 2000);
   };
@@ -401,18 +407,27 @@ const bCols = addB('1|2', () => {
   setColumnMode(lay, lay._cols === 1 ? 2 : 1, vp());
   syncView();
   schedVp(50);
+  focusIme();
 }, 'Toggle 1 / 2 columns');
 const bApp = addB('+', () => (drEl.hidden ? openDrawer() : closeDrawer()), 'Apps');
-const bFull = addB('Full', () => (fs() ? D.exitFullscreen() : D.body.requestFullscreen()).catch(noop));
+const bFull = addB('Full', () => (fs() ? D.exitFullscreen() : D.body.requestFullscreen()).catch(noop).finally(() => focusIme()));
 addB('Paste', pasteClipboard);
 addB('Copy', copyClipboard);
-const bIme = addB('IME', () => (tog(bIme, 'on', !(mb.hidden = !mb.hidden)), imeEl.focus()));
+const bIme = addB('IME', () => {
+  const show = !bIme.classList.contains('on');
+  mb.hidden = !show;
+  tog(bIme, 'on', show);
+  show ? focusIme(true) : isTouchInput() ? blurIme() : focusIme();
+});
 addB('Key', showAuth);
 
-on(D, 'fullscreenchange', () => setKeyboardLock(tog(bFull, 'on', !!fs())));
+on(D, 'fullscreenchange', () => { setKeyboardLock(tog(bFull, 'on', !!fs())); focusIme(); });
 on(D, 'visibilitychange', () => {
   if (D.hidden) exitPointerLock(), releaseAllKeys();
-  else if (isOk()) dec?.recoverAll('vis');
+  else {
+    if (isOk()) dec?.recoverAll('vis');
+    focusIme();
+  }
   syncLockUi();
 });
 const onResize = () => {

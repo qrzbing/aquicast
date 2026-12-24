@@ -177,6 +177,7 @@ All input messages carry `winId` and **window-local logical coordinates `(x, y)`
     {"t": "ime", "winId": 1, "commit": "你好", "preedit": "", "cursor": 0, "delBefore": 0, "delAfter": 0}
     ```
     - Maps 1:1 to `zwp_text_input_v3` / `WaylandServer.imeUpdate`.
+    - `cursor`: caret offset inside `preedit` in **UTF-8 bytes** (`0..utf8ByteLength(preedit)`), matching `zwp_text_input_v3.set_preedit_string` byte-offset semantics (not UTF-16 code units). Sending `commit: ""`, `preedit: ""`, `cursor: 0` cancels/clears any active preedit.
 
 12. **`clipboard`** (Bidirectional)
     ```json

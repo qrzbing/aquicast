@@ -3,6 +3,30 @@
 All notable changes to Aquicast are documented in this file.
 Entries are grouped under both Chinese and English into four categories (omitting empty sections): `新增功能 / Added`, `优化改进 / Improved`, `Bug 修复 / Fixed`, and `破坏性变更 / Breaking Changes`.
 
+## v1.1.2 (2026-12-24)
+
+### 中文
+
+#### 新增功能
+- **v1.1 浏览器拖放文件入 Linux（`"file-drop"`）与双向图片剪贴板（`"image-clipboard"`）**：
+  - 在 [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.6 规范同源 HTTP 侧信道（`POST /drop`、`POST /clip/image`、`GET /clip/image?seq=<n>`，强制 `Authorization: Bearer <token>` 与严格 Origin/Host 校验，严禁 `?token=` 查询参数，`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`）以及 WS `clipboard_img` 通知消息，保持 `"v": 1` 与 24 字节视频头零破坏向后兼容
+  - **画布拖放多文件（`POST /drop`）**：支持直接将 1–16 个本地文件（单文件 ≤128 MiB、单批 ≤256 MiB）拖入任意串流 Linux 窗口画布，精确映射窗口逻辑坐标、展示列高亮与上传进度/结果 Toast（含 `guestDir` 落盘路径提示与混合目录跳过提醒），按码点安全截断超长 CJK 文件名至 `<= 1024 B` 百分号编码并保留扩展名；断连/重连通过 `AbortController` 与会话 Token 锁定及时中止，避免卡死
+  - **浏览器 ↔ Linux 双向图片剪贴板**：`Paste` 与页面 `paste` 事件支持将图片直接上传至 `POST /clip/image`（SecureContext 下单遍 `navigator.clipboard.read()` 同时提取图片与纯文本，避免 Safari/Firefox 消费手势后退化；明文 HTTP LAN 下提供内置粘贴捕获弹窗支持直接 `Ctrl+V` 贴截图/选图/贴文本）；Linux 侧复制图片推送 `clipboard_img` 并在顶栏高亮 `Copy*`，点击时同步构造 `ClipboardItem({ 'image/png': Promise<Blob> })` 保活用户手势并自动转换非 PNG 为 PNG，明文 HTTP 或降级态自动弹出可右键复制/一键下载的图片预览浮层
+
+#### 优化改进
+- **测试扩充与安全加固**：新增 [web/test/drop_clip.test.ts](web/test/drop_clip.test.ts)，单元测试增至 **29 项**；`web/build.sh` 新增 `--reserve-props='^(id|is|at)$'` 防属性混淆与原生 DOM 字段碰撞并采用确定性 `gzip -9nc` 统计，单文件打包体积 **44,918 B 原始 / 20,181 B gzip**（符合 `48 KiB / 20 KiB` 预算，[web/dist/web-v1.json](web/dist/web-v1.json) 同步升级至 `v1.1.2`）
+
+### English
+
+#### Added
+- **v1.1 browser-to-Linux file drag-and-drop (`"file-drop"`) & bidirectional image clipboard (`"image-clipboard"`)**:
+  - Documented same-origin HTTP side-channels (`POST /drop`, `POST /clip/image`, `GET /clip/image?seq=<n>` with `Authorization: Bearer <token>`, strict Origin/Host checks, zero `?token=` query leaks, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`) and WS `clipboard_img` notifications in [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.6 while keeping `"v": 1` and the 24-byte binary header unchanged
+  - **Multi-file canvas drag-drop (`POST /drop`)**: drag 1–16 local files (up to 128 MiB/file, 256 MiB/batch) directly onto any streamed Linux window canvas with column highlight, logical coordinate mapping, progress/result toasts (`guestDir` feedback and mixed-folder notices), code-point-safe `<= 1024 B` percent-encoded `X-Cast-Name` clamping preserving extensions, and `AbortController` + session-token pinning across disconnect/reconnect
+  - **Bidirectional Browser ↔ Linux image clipboard**: `Paste` and `paste` events upload images to `POST /clip/image` (single-pass `navigator.clipboard.read()` extracting both image and `text/plain` for Safari/Firefox compatibility on SecureContext, plus a built-in Paste modal supporting `Ctrl+V` screenshots, file pickers, and text over plain-HTTP LAN); Linux image copies emit `clipboard_img` highlighting `Copy*`, synchronously passing `Promise<Blob>` inside `new ClipboardItem({ 'image/png': ... })` (auto-converting non-PNG blobs to PNG) to preserve Safari/Chromium user activation, with a right-click-copy/download preview modal fallback on plain-HTTP LAN
+
+#### Improved
+- **Expanded tests & bundler hardening**: added [web/test/drop_clip.test.ts](web/test/drop_clip.test.ts) growing `node --test` coverage to **29 tests**; added `--reserve-props='^(id|is|at)$'` and deterministic `gzip -9nc` accounting in `web/build.sh`, shipping at **44,918 B raw / 20,181 B gzip** (within the `48 KiB / 20 KiB` budget, [web/dist/web-v1.json](web/dist/web-v1.json) bumped to `v1.1.2`)
+
 ## v1.1.1 (2026-12-24)
 
 ### 中文

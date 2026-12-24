@@ -7,7 +7,7 @@
 
 Aquicast 是面向 Oronix 的轻量级、发射端无关的**逐窗空间工作台与传输协议**。它通过单条 WebSocket 连接将 Linux Wayland 应用窗口串流至 **Niri 风格横向滚动列** WebGL2 网页工作台，在空闲时严格保持 **0 FPS / 0 kbps**，并让不同解码后端共享同一套极简线协议规范（[spec/aquicast-v1.md](spec/aquicast-v1.md)）。
 
-Web 客户端**零运行时第三方依赖**，经 `esbuild` 编译为单个自包含 HTML 文件（[web/dist/index.html](web/dist/index.html)，原始约 34.1 KB / gzip 约 15.3 KB，硬上限 `<= 48 KiB` 原始 / `<= 20 KiB` gzip），并配套按协议大版本隔离的 SHA-256 清单（[web/dist/web-v1.json](web/dist/web-v1.json)）供 Oronix 按需拉取缓存。
+Web 客户端**零运行时第三方依赖**，经 `esbuild` 编译为单个自包含 HTML 文件（[web/dist/index.html](web/dist/index.html)，原始约 44.9 KB / gzip 约 20.2 KB，硬上限 `<= 48 KiB` 原始 / `<= 20 KiB` gzip），并配套按协议大版本隔离的 SHA-256 清单（[web/dist/web-v1.json](web/dist/web-v1.json)）供 Oronix 按需拉取缓存。
 
 ---
 
@@ -25,8 +25,8 @@ Web 客户端**零运行时第三方依赖**，经 `esbuild` 编译为单个自�
 - **双解码后端（`WebCodecs` + `fMP4/MSE`）共用同一 WebGL2 渲染管线**
   - **WebCodecs（`WC`）**：在回环地址（`127.0.0.1` / `localhost`，如 USB `adb forward`）与 HTTPS（如 `*.ts.net`）下自动启用，支持 `atlas-hevc`（`hvc1`）与 `atlas-h264`（`avc1.640033`），配合 `ptsUs → layoutEpoch` 精确帧映射与严格 **0 FPS / 0 kbps** 空闲语义。
   - **明文 HTTP fMP4/MSE 自动降级（`MSE`）**：在局域网直连或 USB 网络共享等非 HTTPS 环境下零证书摩擦自动切换，内置纯 TypeScript 单帧分片 MP4 封装器，兼容 Safari/iPadOS `ManagedMediaSource` 与 Chrome/Edge/Firefox `MediaSource`（`atlas-h264`），并共用同一套 **0.5 px UV 内缩 WebGL2 图集着色器**（消除 YUV 4:2:0 槽间渗色）。可在 URL 附加 `?mse=1` 或 `#mse=1` 强制进入 MSE 模式用于测试。
-- **逐窗输入、中文 IME 与双向剪贴板**
-  - 支持 `object-fit: contain` 等比精确指针/触控/XR 射线坐标反算、完整 Linux evdev 键码与 XKB 修饰键/锁定状态（`CapsLock` / `NumLock`）映射、移动端触控修饰键栏（`Shift` / `Ctrl` / `Alt` / `Super`）、隐藏 `<textarea>` 中文 IME 组合输入桥（`zwp_text_input_v3`）及双向 UTF-8 剪贴板（`Copy` / `Paste` 与页面 `paste` 事件，与 Wayland 主选择严格隔离）。
+- **逐窗输入、中文 IME、文件拖放与双向文本/图片剪贴板**
+  - 支持 `object-fit: contain` 等比精确指针/触控/XR 射线坐标反算、完整 Linux evdev 键码与 XKB 修饰键/锁定状态（`CapsLock` / `NumLock`）映射、移动端触控修饰键栏（`Shift` / `Ctrl` / `Alt` / `Super`）、隐藏 `<textarea>` 中文 IME 组合输入桥（`zwp_text_input_v3`）、浏览器拖放多文件入 Linux 窗口（`POST /drop`，单批最多 16 文件 / 单文件 ≤128 MiB），以及双向文本 + 光栅图片剪贴板（`POST/GET /clip/image` + WS `clipboard_img`，兼顾 SecureContext `ClipboardItem` 与明文 HTTP LAN 内置粘贴捕获框/图片预览浮层，与 Wayland 主选择严格隔离）。
 - **冻结极简 v1 线协议与跨端共享黄金测试向量**
   - 通过原子纪元化 `layout` 快照与冻结的 **24 字节大端二进制视频帧头**（0 B 帧、鲜 IDR 恢复无旧帧重放、Drop-to-Next-IDR 背压控制），将视频流（`streamId`）与逻辑窗口（`winId`）彻底解耦。
   - 跨端共享 [spec/vectors/vectors.json](spec/vectors/vectors.json) 黄金测试向量，同时由 Aquicast 的 TypeScript 测试与 Oronix 的纯 JVM Java 测试交叉校验。
@@ -62,7 +62,7 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
 | [web/platform/](web/platform/) | 浏览器平台适配层：[decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts)、[decoder_mse.ts](web/platform/decoder_mse.ts)（内置单帧 fMP4 封装器 + `ManagedMediaSource`/`MediaSource` 解码池）、[renderer_webgl2.ts](web/platform/renderer_webgl2.ts) 与 [dom_input.ts](web/platform/dom_input.ts)（Pointer Lock 状态机、键鼠/触控/IME/剪贴板） |
 | [web/main.ts](web/main.ts) 与 [web/template.html](web/template.html) | 单页工作台控制器、顶栏状态遥测、标签条、应用启动抽屉与极简 CSS 外壳 |
 | [web/build.sh](web/build.sh) | 可复现 `esbuild` 打包脚本，强制校验 `48 KiB` 原始 / `20 KiB` gzip 体积上限并生成 [web/dist/index.html](web/dist/index.html) 与 [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/](web/test/) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件（[core.test.ts](web/test/core.test.ts)、[ime.test.ts](web/test/ime.test.ts)），覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池、Pointer Lock 与中文 IME 状态机（24 项测试） |
+| [web/test/](web/test/) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件（[core.test.ts](web/test/core.test.ts)、[ime.test.ts](web/test/ime.test.ts)、[drop_clip.test.ts](web/test/drop_clip.test.ts)），覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池、Pointer Lock、中文 IME、文件拖放与双向图片剪贴板（29 项测试） |
 | [tools/bench_ws.py](tools/bench_ws.py) | 零依赖 Python 3 WebSocket 连通探测与帧率/延迟/空闲 0 FPS 基准压测工具 |
 
 ---

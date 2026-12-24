@@ -7,7 +7,7 @@ English | [简体中文](README_zh.md) | [Oronix](https://github.com/qrzbing/oro
 
 Aquicast is Oronix's lightweight, emitter-agnostic **per-window spatial workspace & wire protocol**. It streams individual Linux Wayland application windows over a single WebSocket connection into a **Niri-style horizontal scrolling column** WebGL2 web workspace, keeping idle windows at **0 FPS / 0 kbps** while sharing one minimal wire contract ([spec/aquicast-v1.md](spec/aquicast-v1.md)) across decoding backends.
 
-The web client has **zero runtime dependencies** and compiles via `esbuild` into a single self-contained HTML bundle ([web/dist/index.html](web/dist/index.html), ~34.1 KB raw / ~15.3 KB gzip, hard budget `<= 48 KiB` raw / `<= 20 KiB` gzip) distributed with a protocol-major-versioned SHA-256 manifest ([web/dist/web-v1.json](web/dist/web-v1.json)).
+The web client has **zero runtime dependencies** and compiles via `esbuild` into a single self-contained HTML bundle ([web/dist/index.html](web/dist/index.html), ~44.9 KB raw / ~20.2 KB gzip, hard budget `<= 48 KiB` raw / `<= 20 KiB` gzip) distributed with a protocol-major-versioned SHA-256 manifest ([web/dist/web-v1.json](web/dist/web-v1.json)).
 
 ---
 
@@ -25,8 +25,8 @@ The web client has **zero runtime dependencies** and compiles via `esbuild` into
 - **Dual decoding backends (`WebCodecs` + `fMP4/MSE`) on one WebGL2 pipeline**
   - **WebCodecs (`WC`)**: Selected automatically on loopback (`127.0.0.1` / `localhost`, e.g. USB `adb forward`) and HTTPS (`*.ts.net`), supporting `atlas-hevc` (`hvc1`) and `atlas-h264` (`avc1.640033`) with `ptsUs → layoutEpoch` frame correlation and strict **0 FPS / 0 kbps** idle semantics.
   - **Plain-HTTP fMP4/MSE fallback (`MSE`)**: Selected automatically on non-HTTPS LAN / USB tethering via a built-in pure-TypeScript single-frame fragmented MP4 muxer targeting Safari/iPadOS `ManagedMediaSource` and Chrome/Edge/Firefox `MediaSource` (`atlas-h264`), feeding the exact same **0.5 px UV-inset WebGL2 atlas shader** (zero YUV 4:2:0 gutter bleeding). Pass `?mse=1` or `#mse=1` to force MSE mode for testing.
-- **Per-window input, CJK IME & bidirectional clipboard**
-  - `object-fit: contain` aspect-accurate coordinate mapping for mouse, touch, and XR spatial rays, full Linux evdev keycode + XKB modifier/lock state (`CapsLock` / `NumLock`) mapping, touch modifier bar (`Shift` / `Ctrl` / `Alt` / `Super`), hidden `<textarea>` CJK/IME composition bridge (`zwp_text_input_v3`), and bidirectional UTF-8 clipboard (`Copy` / `Paste` and `paste` events, strictly isolated from Wayland primary selection).
+- **Per-window input, CJK IME, file drag-drop & bidirectional text/image clipboard**
+  - `object-fit: contain` aspect-accurate coordinate mapping for mouse, touch, and XR spatial rays, full Linux evdev keycode + XKB modifier/lock state (`CapsLock` / `NumLock`) mapping, touch modifier bar (`Shift` / `Ctrl` / `Alt` / `Super`), hidden `<textarea>` CJK/IME composition bridge (`zwp_text_input_v3`), multi-file browser-to-Linux drag-and-drop (`POST /drop`, up to 16 files / 128 MiB per file), and bidirectional text + raster image clipboard (`POST/GET /clip/image` + WS `clipboard_img`, supporting both SecureContext `ClipboardItem` and plain-HTTP LAN Paste/Preview modals, strictly isolated from Wayland primary selection).
 - **Minimal frozen v1 wire protocol & shared golden vectors**
   - Decouples video streams (`streamId`) from logical windows (`winId`) via atomic epoch-versioned `layout` snapshots and a frozen **24-byte big-endian binary video header** (`0` B-frames, fresh IDR recovery without stale replay, Drop-to-Next-IDR backpressure).
   - Shared [spec/vectors/vectors.json](spec/vectors/vectors.json) golden vectors validated identically by Aquicast's TypeScript test suite and Oronix's pure-JVM Java test suite.
@@ -62,7 +62,7 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
 | [web/platform/](web/platform/) | Browser adapters: [decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts), [decoder_mse.ts](web/platform/decoder_mse.ts) (built-in single-frame fMP4 muxer + `ManagedMediaSource`/`MediaSource` pool), [renderer_webgl2.ts](web/platform/renderer_webgl2.ts), and [dom_input.ts](web/platform/dom_input.ts) (Pointer Lock state machine, mouse/touch/keyboard/IME/clipboard) |
 | [web/main.ts](web/main.ts) & [web/template.html](web/template.html) | Single-page workspace controller, HUD telemetry bar, tab strip, launcher drawer, and minimal CSS shell |
 | [web/build.sh](web/build.sh) | Reproducible `esbuild` bundler enforcing the `48 KiB` raw / `20 KiB` gzip size budgets and emitting [web/dist/index.html](web/dist/index.html) + [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/](web/test/) | Node.js built-in test runner (`node --test`) suites ([core.test.ts](web/test/core.test.ts), [ime.test.ts](web/test/ime.test.ts)) covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, Pointer Lock, and CJK IME state machine (24 tests) |
+| [web/test/](web/test/) | Node.js built-in test runner (`node --test`) suites ([core.test.ts](web/test/core.test.ts), [ime.test.ts](web/test/ime.test.ts), [drop_clip.test.ts](web/test/drop_clip.test.ts)) covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, Pointer Lock, CJK IME, file drag-drop, and bidirectional image clipboard (29 tests) |
 | [tools/bench_ws.py](tools/bench_ws.py) | Zero-dependency Python 3 WebSocket smoke probe & latency/FPS/idle benchmark CLI |
 
 ---

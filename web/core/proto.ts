@@ -18,7 +18,7 @@ export interface LayoutStream { id: number; codec: string; w: number; h: number;
 export interface LayoutTile {
   winId: number; streamId: number; x: number; y: number; w: number; h: number;
   lw: number; lh: number; scale: number; title: string; appId: string;
-  parentWinId: number; focused: boolean; imeActive: boolean;
+  parentWinId: number; focused: boolean; imeActive: boolean; ptrLocked?: boolean;
 }
 export interface PongStats { submitted: number; encoded: number; dropped: number; encLatUs: number; }
 export interface LauncherApp { instId: string; instName: string; appKey: string; name: string; }
@@ -30,8 +30,8 @@ export interface ClientHelloMsg {
 export interface ServerHelloMsg { t: 'server_hello'; v: number; profile: string; emitter: string; features: string[]; }
 export interface ErrorMsg { t: 'error'; code: number; msg: string; }
 export interface LayoutMsg { t: 'layout'; epoch: number; gutter: number; streams: LayoutStream[]; tiles: LayoutTile[]; }
-export interface WinMetaMsg { t: 'win_meta'; winId: number; title?: string; imeActive?: boolean; }
-export interface WinCtrlMsg { t: 'win_ctrl'; winId: number; op: 'resize' | 'focus' | 'close'; w?: number; h?: number; scale?: number; focused?: boolean; }
+export interface WinMetaMsg { t: 'win_meta'; winId: number; title?: string; imeActive?: boolean; ptrLocked?: boolean; }
+export interface WinCtrlMsg { t: 'win_ctrl'; winId: number; op: 'resize' | 'focus' | 'close' | 'ptr_lock'; w?: number; h?: number; scale?: number; focused?: boolean; ptrLocked?: boolean; }
 export interface KeyframeReqMsg { t: 'keyframe_req'; streamId: number; reason: string; }
 export type PointerOp = 'move' | 'down' | 'up' | 'leave' | 'rel' | 'touch_down' | 'touch_move' | 'touch_up';
 export interface PointerMsg { t: 'pointer'; winId: number; op: PointerOp; x?: number; y?: number; dx?: number; dy?: number; btn?: number; id?: number; src?: 'mouse' | 'touch' | 'ray'; ts: number; }
@@ -172,7 +172,7 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
   if (raw.t === 'layout' && (
     !Array.isArray(raw.streams) || !Array.isArray(raw.tiles) ||
     !raw.streams.every((s) => hasShape(s, STREAM_SPEC) && (s as any).id > 0) ||
-    !raw.tiles.every((t) => hasShape(t, TILE_SPEC) && (t as any).streamId >= 0)
+    !raw.tiles.every((t) => hasShape(t, TILE_SPEC) && (t as any).streamId >= 0 && ((t as any).ptrLocked === undefined || typeof (t as any).ptrLocked === 'boolean'))
   )) return null;
   if (raw.t === 'app_list' && (
     (raw.reason !== undefined && typeof raw.reason !== 'string') ||
@@ -180,9 +180,13 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
   )) return null;
   if (raw.t === 'win_meta' && (
     (raw.title !== undefined && typeof raw.title !== 'string') ||
-    (raw.imeActive !== undefined && typeof raw.imeActive !== 'boolean')
+    (raw.imeActive !== undefined && typeof raw.imeActive !== 'boolean') ||
+    (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean')
   )) return null;
-  if (raw.t === 'win_ctrl' && !/^(resize|focus|close)$/.test(raw.op as string)) return null;
+  if (raw.t === 'win_ctrl' && (
+    !/^(resize|focus|close|ptr_lock)$/.test(raw.op as string) ||
+    (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean')
+  )) return null;
   if (raw.t === 'pointer' && !/^(move|down|up|leave|rel|touch_down|touch_move|touch_up)$/.test(raw.op as string)) return null;
   return raw as unknown as ControlMessage;
 }

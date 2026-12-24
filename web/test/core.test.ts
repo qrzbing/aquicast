@@ -33,11 +33,12 @@ const vectors = JSON.parse(
 const toHex = (u: Uint8Array) => Buffer.from(u).toString('hex');
 const fromHex = (h: string) => new Uint8Array(Buffer.from(h, 'hex'));
 
-const makeTile = (winId: number, streamId = 1, focused = false): LayoutTile => ({
+const makeTile = (winId: number, streamId = 1, focused = false, ptrLocked?: boolean): LayoutTile => ({
   winId, streamId,
   x: streamId ? 0 : 0, y: streamId ? 0 : 0, w: streamId ? 640 : 0, h: streamId ? 480 : 0,
   lw: 640, lh: 480, scale: 1,
   title: `win-${winId}`, appId: `app-${winId}`, parentWinId: 0, focused, imeActive: false,
+  ...(ptrLocked !== undefined ? { ptrLocked } : {}),
 });
 
 const makeLayout = (
@@ -208,6 +209,59 @@ test('proto v1.1: viewport, launcher messages, client_hello vw/vh/dpr, and Mode 
   assert.equal(parseServerMessage(JSON.stringify({ t: 'app_list', enabled: true, reason: '' })), null);
   assert.equal(validateControlMessage({ t: 'app_launch', instId: 'debian' }), null);
   assert.equal(validateControlMessage({ t: 'app_launch_ack', instId: 'debian', appKey: 'foot', ok: 'yes', msg: '' }), null);
+});
+
+test('proto v1.1 pointer-lock: layout tiles[].ptrLocked, win_meta, win_ctrl ptr_lock, and locked pointer events', () => {
+  const validPtrLock = [
+    {
+      t: 'server_hello', v: 1, profile: 'atlas-h264', emitter: 'oronix',
+      features: ['ime', 'clipboard', 'resize', 'multi-window', 'viewport', 'active-set', 'launcher', 'pointer-lock'],
+    },
+    {
+      t: 'layout', epoch: 10, gutter: 64,
+      streams: [{ id: 1, codec: 'avc1.640033', w: 1280, h: 720, fps: 60 }],
+      tiles: [
+        makeTile(1, 1, true, true),
+        makeTile(2, 0, false, false),
+        makeTile(3, 0, false), // omitted ptrLocked (backward compat)
+      ],
+    },
+    { t: 'win_meta', winId: 1, ptrLocked: true },
+    { t: 'win_meta', winId: 1, ptrLocked: false },
+    { t: 'win_meta', winId: 1, title: 'Quake', imeActive: false, ptrLocked: true },
+    { t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: true },
+    { t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: false },
+    { t: 'pointer', winId: 1, op: 'rel', dx: 14, dy: -7, src: 'mouse', ts: 12345 },
+    { t: 'pointer', winId: 1, op: 'down', btn: 272, src: 'mouse', ts: 12346 },
+    { t: 'pointer', winId: 1, op: 'up', btn: 272, src: 'mouse', ts: 12347 },
+    { t: 'wheel', winId: 1, x: 0, y: 0, dx: 0, dy: 15, discrete: true, ts: 12348 },
+  ];
+
+  for (const m of validPtrLock) {
+    assert.deepEqual(validateControlMessage(m), m, `ptr-lock validate ${m.t}`);
+    assert.deepEqual(parseControlMessage(JSON.stringify(m)), m, `ptr-lock parse ${m.t}`);
+    assert.deepEqual(parseServerMessage(JSON.stringify(m)), m, `ptr-lock serverParse ${m.t}`);
+  }
+
+  // Reject non-boolean ptrLocked across layout.tiles, win_meta, and win_ctrl
+  assert.equal(validateControlMessage({
+    t: 'layout', epoch: 11, gutter: 64, streams: [],
+    tiles: [{ ...makeTile(1, 0), ptrLocked: 'true' }],
+  }), null);
+  assert.equal(validateControlMessage({
+    t: 'layout', epoch: 11, gutter: 64, streams: [],
+    tiles: [{ ...makeTile(1, 0), ptrLocked: 1 }],
+  }), null);
+  assert.equal(validateControlMessage({
+    t: 'layout', epoch: 11, gutter: 64, streams: [],
+    tiles: [{ ...makeTile(1, 0), ptrLocked: null }],
+  }), null);
+  assert.equal(validateControlMessage({ t: 'win_meta', winId: 1, ptrLocked: 'yes' }), null);
+  assert.equal(validateControlMessage({ t: 'win_meta', winId: 1, ptrLocked: 0 }), null);
+  assert.equal(validateControlMessage({ t: 'win_meta', winId: 1, ptrLocked: null }), null);
+  assert.equal(validateControlMessage({ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: 'false' }), null);
+  assert.equal(validateControlMessage({ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: 1 }), null);
+  assert.equal(validateControlMessage({ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: null }), null);
 });
 
 test('proto: parseTokenFragment parses and sanitizes #token=', () => {
@@ -457,6 +511,40 @@ test('layout: stale in-flight layout does not hijack local focus away from focus
   applyLayout(lay, makeLayout(6, [makeTile(30, 1, false)]), vp);
   assert.equal(getFocusedWinId(lay), 30);
   assert.equal(lay._wins.get(30)?.focused, true);
+});
+
+test('layout: commitLayout and applyWinMeta track WindowFrame.ptrLocked without bumping epoch', () => {
+  const lay = createLayoutState();
+  const vp = { w: 1280, h: 720 };
+
+  // Older emitter omitting ptrLocked defaults to false
+  applyLayout(lay, makeLayout(1, [makeTile(1, 1, true)]), vp);
+  assert.equal(lay._wins.get(1)?.ptrLocked, false);
+
+  // Tile advertising ptrLocked: true sets WindowFrame.ptrLocked = true
+  applyLayout(lay, makeLayout(2, [makeTile(1, 1, true, true), makeTile(2, 0, false, false)]), vp);
+  assert.equal(lay._wins.get(1)?.ptrLocked, true);
+  assert.equal(lay._wins.get(2)?.ptrLocked, false);
+
+  // win_meta toggles ptrLocked true <-> false without bumping layout.epoch
+  assert.equal(applyWinMeta(lay, { t: 'win_meta', winId: 1, ptrLocked: false })?.ptrLocked, false);
+  assert.equal(lay._wins.get(1)?.ptrLocked, false);
+  assert.equal(getLatestLayout(lay)?.epoch, 2);
+
+  assert.equal(applyWinMeta(lay, { t: 'win_meta', winId: 1, ptrLocked: true })?.ptrLocked, true);
+  assert.equal(lay._wins.get(1)?.ptrLocked, true);
+  assert.equal(getLatestLayout(lay)?.epoch, 2);
+
+  // Unrelated win_meta (title only) preserves ptrLocked
+  assert.equal(applyWinMeta(lay, { t: 'win_meta', winId: 1, title: 'FPS Game' })?.ptrLocked, true);
+  assert.equal(lay._wins.get(1)?.title, 'FPS Game');
+  assert.equal(lay._wins.get(1)?.ptrLocked, true);
+  assert.equal(getLatestLayout(lay)?.epoch, 2);
+
+  // Subsequent layout omitting ptrLocked resets existing window ptrLocked to false
+  applyLayout(lay, makeLayout(3, [makeTile(1, 1, true)]), vp);
+  assert.equal(lay._wins.get(1)?.ptrLocked, false);
+  assert.equal(getLatestLayout(lay)?.epoch, 3);
 });
 
 // ---------------------------------------------------------------------------
@@ -983,6 +1071,238 @@ test('mse: MseDecoderPool handles ManagedMediaSource, serialized queue, 0-FPS ID
     pool.sync([]);
     assert.deepEqual(drops, [1]);
     pool.closeAll();
+  } finally {
+    Object.assign(g, orig);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. DOM Input Pointer Lock State Machine (platform/dom_input.ts)
+// ---------------------------------------------------------------------------
+
+test('dom_input: Pointer Lock recapture swallow, fallback, rel/buttons/wheel, Esc release, lockDenied, syncPointerLock', async () => {
+  const g = globalThis as any;
+  const orig = { document: g.document, window: g.window };
+
+  const makeClassList = () => {
+    const s = new Set<string>();
+    return { toggle(c: string, v?: boolean) { const on = v ?? !s.has(c); on ? s.add(c) : s.delete(c); return on; } };
+  };
+  class FakeTarget {
+    _ls = new Map<string, ((e: any) => void)[]>();
+    addEventListener(ev: string, fn: (e: any) => void) {
+      let a = this._ls.get(ev);
+      if (!a) this._ls.set(ev, (a = []));
+      a.push(fn);
+    }
+    dispatchEvent(e: any) {
+      for (const fn of this._ls.get(e.type) ?? []) fn(e);
+      return true;
+    }
+  }
+  class FakeEl extends FakeTarget {
+    tagName: string;
+    parentElement: any = null;
+    children: any[] = [];
+    classList = makeClassList();
+    textContent = '';
+    value = '';
+    width = 640;
+    height = 480;
+    onclick: any = null;
+    constructor(tag: string) { super(); this.tagName = tag.toUpperCase(); }
+    append(...els: any[]) { for (const e of els) { e.parentElement = this; this.children.push(e); } }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; }
+    setPointerCapture() {}
+    blur() {}
+  }
+
+  const fakeDoc = new FakeTarget() as any;
+  fakeDoc.pointerLockElement = null;
+  fakeDoc.activeElement = null;
+  fakeDoc.createElement = (tag: string) => new FakeEl(tag);
+  let exitCalls = 0;
+  fakeDoc.exitPointerLock = () => {
+    exitCalls++;
+    if (fakeDoc.pointerLockElement) {
+      fakeDoc.pointerLockElement = null;
+      fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+    }
+  };
+  const fakeWin = new FakeTarget() as any;
+  fakeWin.isSecureContext = false; // verify plain HTTP LAN works without SecureContext!
+
+  g.document = fakeDoc;
+  g.window = fakeWin;
+
+  try {
+    const dom = await import('../platform/dom_input.ts');
+    const sent: any[] = [];
+    const lay = createLayoutState();
+    const vp = { w: 1280, h: 720 };
+    applyLayout(lay, makeLayout(1, [makeTile(1, 1, true, true), makeTile(2, 1, false, false)]), vp);
+
+    const wsEl = new FakeEl('div');
+    const col1 = new FakeEl('div') as any; col1._id = 1;
+    const cv1 = new FakeEl('canvas') as any;
+    col1.append(cv1); wsEl.append(col1);
+
+    let reqOpts: any[] = [];
+    let lockMode: 'ok' | 'fallback_ok' | 'deny' = 'fallback_ok';
+    cv1.requestPointerLock = (opts?: any) => {
+      reqOpts.push(opts);
+      if (lockMode === 'fallback_ok' && opts?.unadjustedMovement) {
+        // Simulate browser rejecting unadjustedMovement (and firing pointerlockerror before fallback!)
+        fakeDoc.dispatchEvent({ type: 'pointerlockerror' });
+        return Promise.reject(new Error('NotSupportedError'));
+      }
+      if (lockMode === 'deny') {
+        return Promise.reject(new Error('SecurityError'));
+      }
+      fakeDoc.pointerLockElement = cv1;
+      fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+      return Promise.resolve();
+    };
+
+    const imeEl = new FakeEl('textarea') as any;
+    const barEl = new FakeEl('div') as any;
+    let blocked = false, focused: number[] = [], lockUiUpdates = 0;
+    dom.initInput(
+      (m) => sent.push(m),
+      lay,
+      (id) => { focused.push(id); focusWindow(lay, id, vp); },
+      () => blocked,
+      () => {},
+      () => {},
+      wsEl as any,
+      imeEl,
+      barEl,
+      () => { lockUiUpdates++; },
+    );
+
+    const firePtr = (type: string, props: Record<string, any> = {}) => {
+      wsEl.dispatchEvent({
+        type, target: cv1, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0,
+        clientX: 100, clientY: 100, movementX: 0, movementY: 0, timeStamp: 50,
+        preventDefault() {},
+        ...props,
+      });
+    };
+    const fireWheel = (props: Record<string, any> = {}) => {
+      wsEl.dispatchEvent({
+        type: 'wheel', target: cv1, deltaX: 0, deltaY: 120, deltaMode: 0, altKey: false, timeStamp: 60,
+        preventDefault() {},
+        ...props,
+      });
+    };
+
+    // 1. Recapture click swallows pointerdown, retries without unadjustedMovement, enters lock, swallows matching pointerup
+    firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(reqOpts.length, 2);
+    assert.deepEqual(reqOpts[0], { unadjustedMovement: true });
+    assert.equal(reqOpts[1], undefined);
+    assert.equal(dom.getLockedWinId(), 1);
+    assert.deepEqual(focused, [1]);
+    assert.deepEqual(sent, [{ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: true }]);
+    assert.ok(lockUiUpdates > 0);
+    // Matching pointerup of recapture click is swallowed!
+    firePtr('pointerup', { pointerId: 1, button: 0, buttons: 0 });
+    assert.equal(sent.length, 1);
+
+    // 2. Locked relative movement skips (0,0) and sends op:'rel'
+    sent.length = 0;
+    firePtr('pointermove', { button: -1, movementX: 0, movementY: 0 });
+    assert.equal(sent.length, 0);
+    firePtr('pointermove', { button: -1, movementX: 12, movementY: -5, timeStamp: 100 });
+    assert.deepEqual(sent, [{ t: 'pointer', winId: 1, op: 'rel', dx: 12, dy: -5, src: 'mouse', ts: 100 }]);
+
+    // 3. Locked buttons omit x and y, and chorded button during pointermove works
+    sent.length = 0;
+    firePtr('pointerdown', { button: 0, buttons: 1, timeStamp: 110 });
+    assert.deepEqual(sent[0], { t: 'pointer', winId: 1, op: 'down', btn: 272, src: 'mouse', ts: 110 });
+    assert.equal('x' in sent[0], false);
+    assert.equal('y' in sent[0], false);
+    // Chorded RMB press while holding LMB
+    firePtr('pointermove', { button: 2, buttons: 3, movementX: 2, movementY: 0, timeStamp: 115 });
+    assert.deepEqual(sent[1], { t: 'pointer', winId: 1, op: 'rel', dx: 2, dy: 0, src: 'mouse', ts: 115 });
+    assert.deepEqual(sent[2], { t: 'pointer', winId: 1, op: 'down', btn: 273, src: 'mouse', ts: 115 });
+    assert.equal('x' in sent[2], false);
+    // Spurious pointerout & pointercancel while locked are ignored
+    firePtr('pointerout', {});
+    firePtr('pointercancel', {});
+    assert.equal(sent.length, 3);
+
+    // 4. Locked wheel emits x:0, y:0
+    sent.length = 0;
+    fireWheel({ deltaY: 120, timeStamp: 120 });
+    assert.deepEqual(sent, [{ t: 'wheel', winId: 1, x: 0, y: 0, dx: 0, dy: 15, discrete: true, ts: 120 }]);
+
+    // 5. Hold a key, then simulate Esc unlock -> releases held buttons (272, 273) & key (W=17) + sends win_ctrl ptr_lock false
+    fakeWin.dispatchEvent({
+      type: 'keydown', code: 'KeyW', isComposing: false, altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+      timeStamp: 125, preventDefault() {}, getModifierState: () => false,
+    });
+    sent.length = 0;
+    fakeDoc.pointerLockElement = null;
+    fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+    assert.equal(dom.getLockedWinId(), 0);
+    assert.deepEqual(sent.filter((m) => m.t === 'pointer'), [
+      { t: 'pointer', winId: 1, op: 'up', btn: 272, src: 'mouse', ts: 0 },
+      { t: 'pointer', winId: 1, op: 'up', btn: 273, src: 'mouse', ts: 0 },
+    ]);
+    assert.deepEqual(sent.filter((m) => m.t === 'key'), [
+      { t: 'key', winId: 1, code: 17, down: false, mods: 0, locked: -1, ts: 0 },
+    ]);
+    assert.deepEqual(sent.at(-1), { t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: false });
+
+    // 6. Denied pointer lock adds winId to lockDenied so subsequent clicks fall through as absolute events
+    sent.length = 0;
+    lockMode = 'deny';
+    firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(dom.getLockedWinId(), 0);
+    // Next click is NOT swallowed -> sends normal absolute pointer down with x, y
+    firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1, clientX: 320, clientY: 240, timeStamp: 200 });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].op, 'down');
+    assert.equal(sent[0].x, 320);
+    assert.equal(sent[0].y, 240);
+
+    // 7. requestWinPointerLock clears lockDenied and succeeds when allowed again
+    sent.length = 0;
+    lockMode = 'ok';
+    dom.requestWinPointerLock(cv1, 1);
+    assert.equal(dom.getLockedWinId(), 1);
+    assert.deepEqual(sent, [{ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: true }]);
+
+    // 8. syncPointerLock exits lock when guest clears ptrLocked (and also when blocked or focus changes)
+    sent.length = 0;
+    applyWinMeta(lay, { t: 'win_meta', winId: 1, ptrLocked: false });
+    const prevExits = exitCalls;
+    dom.syncPointerLock(lay);
+    assert.equal(exitCalls, prevExits + 1);
+    assert.equal(dom.getLockedWinId(), 0);
+    assert.deepEqual(sent, [{ t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: false }]);
+
+    // 9. Re-lock then exit on isBlocked() === true
+    applyWinMeta(lay, { t: 'win_meta', winId: 1, ptrLocked: true });
+    dom.requestWinPointerLock(cv1, 1);
+    assert.equal(dom.getLockedWinId(), 1);
+    blocked = true;
+    dom.syncPointerLock(lay);
+    assert.equal(dom.getLockedWinId(), 0);
+    blocked = false;
+
+    // 10. clearPointerLockState resets without sending spurious win_ctrl on disconnect
+    dom.requestWinPointerLock(cv1, 1);
+    assert.equal(dom.getLockedWinId(), 1);
+    sent.length = 0;
+    dom.clearPointerLockState();
+    assert.equal(dom.getLockedWinId(), 0);
+    fakeDoc.pointerLockElement = null;
+    fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+    assert.equal(sent.length, 0);
   } finally {
     Object.assign(g, orig);
   }

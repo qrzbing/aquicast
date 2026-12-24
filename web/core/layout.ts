@@ -12,7 +12,7 @@ export interface WindowFrame {
   winId: number; streamId: number;
   lw: number; lh: number; scale: number;
   title: string; appId: string; parentWinId: number;
-  focused: boolean; imeActive: boolean;
+  focused: boolean; imeActive: boolean; ptrLocked: boolean;
 }
 export interface LayoutDiff {
   addedStreams: LayoutStream[]; updatedStreams: LayoutStream[]; removedStreams: number[];
@@ -129,13 +129,13 @@ export function commitLayout(s: LayoutState, msg: LayoutMsg, vp: Viewport): numb
       f.streamId = t.streamId;
       f.lw = t.lw; f.lh = t.lh; f.scale = t.scale;
       f.title = t.title; f.appId = t.appId; f.parentWinId = t.parentWinId;
-      f.focused = t.focused; f.imeActive = t.imeActive;
+      f.focused = t.focused; f.imeActive = t.imeActive; f.ptrLocked = !!t.ptrLocked;
     } else {
       W.set(t.winId, {
         winId: t.winId, streamId: t.streamId,
         lw: t.lw, lh: t.lh, scale: t.scale,
         title: t.title, appId: t.appId, parentWinId: t.parentWinId,
-        focused: t.focused, imeActive: t.imeActive,
+        focused: t.focused, imeActive: t.imeActive, ptrLocked: !!t.ptrLocked,
       });
       s._order.push(t.winId);
       added.push(t.winId);
@@ -185,7 +185,11 @@ export function applyLayout(s: LayoutState, msg: LayoutMsg, vp: Viewport = { w: 
 
 export const applyWinMeta = (s: LayoutState, m: WinMetaMsg): WindowFrame | null => {
   const f = s._wins.get(m.winId);
-  if (f) { if (m.title != null) f.title = m.title; if (m.imeActive != null) f.imeActive = m.imeActive; }
+  if (f) {
+    if (m.title != null) f.title = m.title;
+    if (m.imeActive != null) f.imeActive = m.imeActive;
+    if (m.ptrLocked != null) f.ptrLocked = m.ptrLocked;
+  }
   return f ?? null;
 };
 

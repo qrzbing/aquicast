@@ -223,7 +223,7 @@ For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
 
 ## 5. v1.1 Backward-Compatible Extensions
 
-Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, and an allowlisted remote app launcher. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
+Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, and browser Pointer Lock relative mouse capture. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
 
 ### 5.1 Handshake Capabilities & Initial Viewport
 
@@ -235,6 +235,7 @@ Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged
    - `"viewport"`: emitter accepts `viewport` messages and dynamically sizes active windows to match the client workspace and column mode.
    - `"active-set"`: emitter supports Mode 3 offscreen culling based on `viewport.visible`.
    - `"launcher"`: emitter exposes the allowlisted remote app launcher messages (`app_list_req` / `app_list` / `app_launch` / `app_launch_ack`).
+   - `"pointer-lock"`: emitter advertises per-window pointer lock requests (`layout.tiles[].ptrLocked`, `win_meta.ptrLocked`) and accepts `win_ctrl` `op: "ptr_lock"` notifications plus locked raw relative pointer input.
 
 ### 5.2 Dynamic Viewport & Active-Set Reporting
 
@@ -283,3 +284,37 @@ Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged
     ```json
     {"t": "app_launch_ack", "instId": "debian", "appKey": "foot", "ok": true, "msg": ""}
     ```
+
+### 5.5 Pointer Lock & Relative Pointer Capture (`"pointer-lock"`)
+
+Enables true raw relative mouse input for 3D games and apps that request Wayland pointer lock / relative pointer constraints, without bumping `PROTOCOL_VERSION` (`"v": 1`).
+
+1. **Emitter → Client lock state**:
+   - `layout.tiles[].ptrLocked` (`boolean`, optional; defaults to `false` when omitted by older emitters): `true` when the guest window currently requests/holds pointer lock. Preserved on Mode 3 offscreen culled tiles alongside other tile metadata.
+   - `win_meta.ptrLocked` (`boolean`, optional): lightweight update that toggles `ptrLocked` for `winId` without bumping `layout.epoch`:
+     ```json
+     {"t": "win_meta", "winId": 1, "ptrLocked": true}
+     ```
+2. **Client → Emitter browser lock state (`win_ctrl` `op: "ptr_lock"`)**:
+   - Extends `win_ctrl.op` with `"ptr_lock"` and optional boolean `ptrLocked`:
+     ```json
+     {"t": "win_ctrl", "winId": 1, "op": "ptr_lock", "ptrLocked": true}
+     {"t": "win_ctrl", "winId": 1, "op": "ptr_lock", "ptrLocked": false}
+     ```
+   - Sent with `ptrLocked: true` when the client acquires browser Pointer Lock (`document.pointerLockElement`) on `winId`'s canvas, and `ptrLocked: false` when Pointer Lock exits (`Esc`, tab blur/visibility loss, focus/window switch, modal/drawer open, or window close).
+   - Before sending `ptrLocked: false`, the client releases any mouse buttons pressed while locked (via coordinate-less `pointer` `op: "up"`) and all held keys.
+3. **Locked input semantics (`pointer` & `wheel` while Pointer Lock is active on `winId`)**:
+   - **Relative motion**: clients emit `pointer` with `op: "rel"` carrying raw movement deltas (`dx`, `dy`); zero deltas (`dx === 0 && dy === 0`) are skipped:
+     ```json
+     {"t": "pointer", "winId": 1, "op": "rel", "dx": 12, "dy": -5, "src": "mouse", "ts": 12345}
+     ```
+   - **Locked mouse buttons**: clients emit `pointer` with `op: "down"` or `"up"` and **MUST omit `x` and `y`** so the emitter dispatches directly to captured Wayland pointer buttons without warping or modifying pointer view coordinates:
+     ```json
+     {"t": "pointer", "winId": 1, "op": "down", "btn": 272, "src": "mouse", "ts": 12345}
+     {"t": "pointer", "winId": 1, "op": "up", "btn": 272, "src": "mouse", "ts": 12360}
+     ```
+   - **Locked wheel**: clients emit `wheel` with `"x": 0, "y": 0` (preserving v1 schema compatibility while the emitter skips synthetic hover-move when pointer-locked):
+     ```json
+     {"t": "wheel", "winId": 1, "x": 0, "y": 0, "dx": 0.0, "dy": 15.0, "discrete": true, "ts": 12370}
+     ```
+   - **Recapture click swallowing & graceful fallback**: when `ptrLocked` is `true` and browser Pointer Lock is not yet active, a mouse click on the canvas requests Pointer Lock and swallows the matching `pointerdown`/`pointerup` pair so no bogus click leaks to the guest. If the browser denies Pointer Lock (`pointerlockerror` / rejected promise), clients fall back to normal absolute pointer events for that window until the guest re-requests lock or the user triggers manual lock.

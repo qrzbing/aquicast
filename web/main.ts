@@ -18,15 +18,16 @@ import {
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
-  btn, copyClipboard, D, initInput, mk, nav, noop, on, onRemoteClipboard, pasteClipboard,
-  pd, releaseAllKeys, setKeyboardLock, tog, tx, W,
+  btn, clearPointerLockState, copyClipboard, D, exitPointerLock, getLockedWinId, initInput, mk,
+  nav, noop, on, onRemoteClipboard, pasteClipboard, pd, releaseAllKeys, requestWinPointerLock,
+  setKeyboardLock, syncPointerLock, tog, tx, W,
 } from './platform/dom_input.ts';
 import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
 const L = location, now = Date.now, fs = () => D.fullscreenElement;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => D.getElementById(id) as T;
 const st = $('s'), ss = $('t'), tabsEl = $('tabs'), actEl = $('act');
-const wsEl = $('w'), trEl = $('tr'), emEl = $('em'), mb = $('m');
+const wsEl = $('w'), trEl = $('tr'), plEl = $('pl'), emEl = $('em'), mb = $('m');
 const imeEl = $<HTMLTextAreaElement>('i'), drEl = $('dr');
 const au = $('a'), fm = $<HTMLFormElement>('f'), at = $<HTMLInputElement>('k'), ae = $('e');
 
@@ -164,16 +165,32 @@ const emPanel = createLauncherPanel(emEl, false);
 const drPanel = createLauncherPanel(drEl, true);
 const syncLaunchers = () => { if (!emEl.hidden) emPanel._upd(); if (!drEl.hidden) drPanel._upd(); };
 
-const closeDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); };
+const syncLockUi = () => {
+  syncPointerLock(lay);
+  const fid = getFocusedWinId(lay), ff = fid != null ? lay._wins.get(fid) : undefined;
+  const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0;
+  const isLocked = fid != null && getLockedWinId() === fid;
+  bLock.hidden = !want;
+  if (want) {
+    tx(bLock, isLocked ? 'Locked' : 'Lock');
+    tog(bLock, 'on', isLocked);
+    tog(bLock, 'warn', !isLocked);
+    bLock.title = isLocked ? 'Mouse locked (Esc to release)' : 'Click to lock mouse (Esc to release)';
+  }
+  plEl.hidden = !(want && !isLocked && !isInputBlocked());
+};
+
+const closeDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); };
 const openDrawer = () => {
-  releaseAllKeys();
+  exitPointerLock(); releaseAllKeys();
   drEl.hidden = false; tog(bApp, 'on', true);
+  syncLockUi();
   if (isOk() && hasLauncher()) reqApps();
   drPanel._upd(); drPanel._foc();
 };
 const showAuth = (err?: unknown) => {
-  closeDrawer(); releaseAllKeys();
-  tx(ae, typeof err === 'string' ? err : ''); au.hidden = false; at.focus();
+  exitPointerLock(); closeDrawer(); releaseAllKeys();
+  tx(ae, typeof err === 'string' ? err : ''); au.hidden = false; syncLockUi(); at.focus();
 };
 
 const syncView = () => {
@@ -206,6 +223,7 @@ const syncView = () => {
   const showEmpty = isOk() && !lay._wins.size;
   emEl.hidden = !showEmpty;
   if (showEmpty) emPanel._upd();
+  syncLockUi();
 };
 
 const focWin = (winId: number) => {
@@ -244,7 +262,7 @@ const stepFocus = (dir: number) => {
 };
 
 const isInputBlocked = () => !au.hidden || !drEl.hidden || !emEl.hidden;
-initInput(send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb);
+initInput(send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb, syncLockUi);
 if (nav.maxTouchPoints) mb.hidden = false;
 
 // Tab strip interactions: click pill to focus/scroll, click '×' to close, plain wheel scrolls columns
@@ -274,8 +292,8 @@ const onQ = (id: number, q: number) => sessionReportQueue(sess, id, q, now());
 
 const connect = () => {
   if (!tok) return showAuth();
-  if (ws) ws.onclose = null, ws.close();
-  au.hidden = true; sessionBeginConnect(sess); hud();
+  if (ws) { ws.onclose = null; ws.close(); exitPointerLock(); clearPointerLockState(); }
+  au.hidden = true; sessionBeginConnect(sess); syncLockUi(); hud();
 
   const sock = ws = new WebSocket('ws' + L.origin.slice(4) + '/ws');
   sock.binaryType = 'arraybuffer';
@@ -354,10 +372,11 @@ const connect = () => {
     ws = null; clearTimeout(vpTm); vpTm = 0; lastVpKey = '';
     launching.forEach((id) => clearTimeout(id)); launching.clear();
     appList = null; appReq = false; launchPend = false; launchMsg = ''; launchOk = null;
+    exitPointerLock(); clearPointerLockState();
     releaseAllKeys(); dec?.closeAll();
     tx(trEl, ''); colsMap.clear(); tx(tabsEl, ''); tabMap.clear();
     emEl.hidden = true; closeDrawer();
-    resetLayout(lay); sessionOnClose(sess, c, ev.reason); hud();
+    resetLayout(lay); sessionOnClose(sess, c, ev.reason); syncLockUi(); hud();
     if (c === WS_CLOSE_AUTH_FAILED) showAuth('Auth');
     else if (c < WS_CLOSE_AUTH_FAILED) setTimeout(() => !ws && connect(), 2000);
   };
@@ -368,6 +387,15 @@ const addB = (lb: string, fn: () => void, tip?: string) => {
   if (tip) b.title = tip;
   return b;
 };
+const bLock = addB('Lock', () => {
+  if (getLockedWinId() > 0) exitPointerLock();
+  else {
+    const fid = getFocusedWinId(lay);
+    const cv = fid != null ? (colsMap.get(fid)?.firstChild as HTMLCanvasElement | null) : null;
+    if (fid != null && cv) requestWinPointerLock(cv, fid);
+  }
+});
+bLock.hidden = true;
 const bCols = addB('1|2', () => {
   setColumnMode(lay, lay._cols === 1 ? 2 : 1, vp());
   syncView();
@@ -381,7 +409,11 @@ const bIme = addB('IME', () => (tog(bIme, 'on', !(mb.hidden = !mb.hidden)), imeE
 addB('Key', showAuth);
 
 on(D, 'fullscreenchange', () => setKeyboardLock(tog(bFull, 'on', !!fs())));
-on(D, 'visibilitychange', () => { D.hidden ? releaseAllKeys() : isOk() && dec?.recoverAll('vis'); });
+on(D, 'visibilitychange', () => {
+  if (D.hidden) exitPointerLock(), releaseAllKeys();
+  else if (isOk()) dec?.recoverAll('vis');
+  syncLockUi();
+});
 const onResize = () => {
   const v = vp(), eff = getEffectiveCols(lay, v), fid = getFocusedWinId(lay);
   if (eff !== prevEff && fid != null) scrollToWindow(lay, fid, v);

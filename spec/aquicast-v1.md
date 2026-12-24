@@ -222,9 +222,9 @@ For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
 
 ---
 
-## 5. v1.1 Backward-Compatible Extensions
+## 5. v1.1 / v1.2 Backward-Compatible Extensions
 
-Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, browser Pointer Lock relative mouse capture, browser-to-Linux file drag-and-drop, and bidirectional image clipboard. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
+Aquicast v1.1 and v1.2 preserve `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, browser Pointer Lock relative mouse capture, browser-to-Linux file drag-and-drop, bidirectional image clipboard, and 1-to-N multi-window fan-out. Unknown JSON fields and optional capabilities remain safely ignorable by older v1 peers.
 
 ### 5.1 Handshake Capabilities & Initial Viewport
 
@@ -376,3 +376,50 @@ All side-channel endpoints (`POST /drop`, `POST /clip/image`, `GET /clip/image`)
   - Client fetches the image on demand with `Authorization: Bearer <token>` (NEVER `?token=` in the query string). `?seq=<n>` is optional; when provided, the emitter validates freshness and returns `404 Not Found` if `seq` is stale or unavailable (when omitted, returns the current clipboard image if present, else `404`).
   - Emitter responds `200 OK` with the raw image bytes, `Content-Type: <mime>`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`.
   - On `[SecureContext]` browsers with `navigator.clipboard.write` + `ClipboardItem`, clients SHOULD invoke `navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlobPromise })])` synchronously within the click gesture (converting non-PNG blobs to `image/png` inside the promise chain) to preserve user activation on Safari and slow-LAN Chromium. On non-secure HTTP LAN origins or if clipboard write is rejected, clients display an inline preview modal with right-click copy and download fallback.
+
+### 5.7 Multi-Window Fan-Out (`"fanout"`)
+
+Aquicast v1.2 adds backward-compatible 1-to-N multi-browser window fan-out (supporting VR spatial browser windows, multi-monitor desktop pop-outs, and cross-device companion views from a single hardware encoder), preserving `"v": 1` and the **24-byte binary video header unchanged**.
+
+1. **Feature advertisement (`server_hello.features`)**:
+   - `"fanout"`: emitter supports concurrent multi-client sessions (up to `MAX_CLIENTS = 4`), shared single-encoder atlas fan-out, per-window claiming, and `4004 max_clients` admission control.
+2. **`client_hello` optional fields** (Client → Emitter):
+   ```json
+   {
+     "t": "client_hello",
+     "v": 1,
+     "auth": "0123456789abcdef0123456789abcdef",
+     "clientId": "a1b2c3d4e5f60718",
+     "mode": "window",
+     "pinWinId": 3,
+     "profiles": ["atlas-hevc", "atlas-h264"],
+     "maxStreams": 4,
+     "maxTexSize": 4096,
+     "maxFps": 60,
+     "vw": 1280, "vh": 800, "dpr": 1.5
+   }
+   ```
+   - `clientId` (`string`, optional): per-tab/window client identifier matching `^[0-9a-f]{16,32}$` (browser clients persist it in `sessionStorage` under `aq_cid` so reloads keep the same ID while newly opened windows get distinct IDs). If omitted or invalid, the emitter degrades to legacy single-client mode and preempts all existing sessions with `4003`.
+   - `mode` (`"workspace"` | `"window"`, optional; default `"workspace"`): selects either Hub Niri scrolling column mode (`"workspace"`) or independent single-window spatial mode (`"window"`).
+   - `pinWinId` (`number`, optional; `> 0`): initial window hint asking the emitter to include `pinWinId` in the initial visible union `V` on first frame without an extra layout round-trip.
+3. **`layout.tiles[]` optional field** (Emitter → Client):
+   - `claimed` (`boolean`, optional; defaults to `false` when omitted): `true` when the window is currently claimed by at least one online `"window"`-mode client. Exposes no peer `clientId`s and enables `#win=auto` clients to pick the first unclaimed window.
+4. **`viewport` optional field** (Client → Emitter):
+   - `mode` (`"workspace"` | `"window"`, optional): updates the emitter's session mode when switching live between single-window and Hub workspace modes, keeping `layout.tiles[].claimed` accurate. In `"window"` mode, clients send `cols: 1`, `mode: "window"`, and `visible: [activeWinId]` (or `[]` when no window is bound).
+5. **WebSocket Close & Error Codes**:
+   - `4003` (`superseded`): when a newly authenticated client presents a valid `clientId` matching an existing online session, ONLY that matching session is closed with `4003` and replaced; peer sessions remain untouched. When a legacy client omits `clientId` (or supplies an invalid one), all existing sessions are closed with `4003`.
+   - `4004` (`max_clients`): all `4` concurrent client slots are occupied (excluding same-`clientId` replacement). The emitter sends `{"t": "error", "code": 4004, "msg": "max_clients"}` and closes the new connection with `4004` without disrupting existing sessions. Clients MUST treat `4004` as fatal and MUST NOT auto-reconnect in a loop (require explicit user retry).
+6. **Heterogeneous Codec Intersection**:
+   - A single hardware encoder outputs one shared bitstream. The emitter intersects `supportedProfiles` across all active sessions: `"atlas-hevc"` is selected only if hardware/settings allow HEVC and **every** active session declares `"atlas-hevc"`. If any connecting session is H.264-only (e.g., plain HTTP MSE client), the emitter downgrades globally to `"atlas-h264"`, broadcasts a new `layout` epoch with updated `streams[].codec`, and emits fresh `CONFIG` + `KEY` frames for seamless decoder rebuild. Disconnect of an H.264-only client does not forcibly restart the encoder; HEVC is re-evaluated on the next fresh encoder start.
+7. **MRU 4-Slot Visible Union (`V = ⋃ V_i`) & 4K Thermal Guardrail**:
+   - Each session tracks a monotonically increasing `lastInteractSeq` (bumped on auth, focus, pointer down, key, IME, viewport update, or pin). The emitter forms the visible union `V` by scanning sessions in descending `lastInteractSeq` order and adding alive `visibleWinIds` without duplicates up to `|V| <= 4`.
+   - Windows outside `V` remain in `layout.tiles[]` with `streamId: 0, x: 0, y: 0, w: 0, h: 0` (Mode 3 culled) with full metadata preserved. A `"window"`-mode client whose active target is evicted (`streamId === 0 || w < 1 || h < 1`) MUST preserve its `<canvas>` last frame (Mode 3 snapshot invariant) and display a clickable resume affordance that sends `win_ctrl(activeWinId, "focus", focused: true)` (plus `viewport` if needed) to promote the window back into `V`.
+   - For `N = 1` client, single-client adaptive viewport packing (`v1.1`) is preserved identically. For `N >= 2` clients with `|V| == 2`, the emitter uses a fixed `2×1` shared atlas (`2560×1440` or `3840×2160` if 4K is enabled) at `60 fps`. For `N >= 2` clients with `|V| ∈ {3, 4}`, the emitter uses a fixed `2×2` shared atlas: `2560×1440@60fps` by default, or **`3840×2160@30fps`** when 4K is enabled (mandatory VPU/thermal guardrail).
+   - When multiple sessions view the same `winId`, the highest-`lastInteractSeq` session viewing it is authoritative for `dpr`/scale and explicit `resize` requests to prevent `wl_configure` oscillation.
+8. **URL Fragment Launch Semantics (`#token=<32hex>&win=auto|<id>`)**:
+   - Workspace Hub: `http://<host>:<port>/#token=<32hex>`
+   - Single-window pinned: `http://<host>:<port>/#token=<32hex>&win=<id>`
+   - Single-window auto-claim: `http://<host>:<port>/#token=<32hex>&win=auto`
+   - Fragment parameters are order-independent (and preserve `mse=1` if present). Clients MUST extract `token` into memory on load (and `hashchange`) and immediately strip `token=` via `history.replaceState` while preserving `#win=...` (and `mse=1` if present) so page reloads retain window mode without leaking the token in URL history.
+9. **`parentWinId` Modal Child Stack Routing**:
+   - In `"window"` mode pinned to root window `P`, when `layout` introduces a newly added window `C` whose `parentWinId` ancestor chain reaches `P` (walked up to depth 16 with cycle detection, covering both native Wayland modal dialogs and emitter-synthesized logical parents such as `PortalFileChooser` `zenity`/`kdialog`), the client pushes `C` onto a temporary `modalStack`, switches `visible` and focus to `C` (showing a `Dialog for <P.title>` indicator), and automatically pops back to `P` (or the previous stack top) when `C` closes. If `P` itself disappears from `layout`, the client clears `modalStack` and displays a closed-window action card instead of a dead black screen.

@@ -236,7 +236,7 @@ export function syncPointerLock(lay: LayoutState): void {
 
 export function initInput(
   send: (m: ControlMessage) => void, lay: LayoutState, foc: (id: number) => void,
-  isBlocked: () => boolean, onNav: (delta: number) => void, onScroll: (delta: number) => void,
+  isBlocked: () => boolean, onNav: (delta: number) => boolean | void, onScroll: (delta: number) => boolean | void,
   wsEl: HTMLElement, ime: HTMLTextAreaElement, bar: HTMLElement, onLock: () => void = noop,
 ): void {
   _send = send; _lay = lay; _foc = foc; _isBlocked = isBlocked; _onLock = onLock; imeEl = ime; barEl = bar;
@@ -377,13 +377,12 @@ export function initInput(
   on(wsEl, 'contextmenu', (e: Event) => cvId(e) && pd(e));
   sp('down move up cancel out').forEach((k) => on(wsEl, 'pointer' + k, ptr));
 
-  // Plain wheel on <canvas> ALWAYS passes through to the Linux app; Alt+Wheel scrolls Niri columns.
+  // Plain wheel on <canvas> ALWAYS passes through to the Linux app; Alt+Wheel scrolls Niri columns in workspace mode.
   on(wsEl, 'wheel', (e: WheelEvent) => {
     if (e.altKey) {
-      pd(e);
       const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-      if (d) onScroll(d > 0 ? 1 : -1);
-      return;
+      if (!d) { pd(e); return; }
+      if (onScroll(d > 0 ? 1 : -1) !== false) { pd(e); return; }
     }
     if (lockedWinId > 0) {
       pd(e);
@@ -412,7 +411,7 @@ export function initInput(
     if (down) {
       if (isImeKey(ev) || isTextPass(ev)) return;
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (c === 'BracketLeft' || c === 'BracketRight')) {
-        pd(ev); navSwallowed.add(c); onNav(c === 'BracketLeft' ? -1 : 1); return;
+        if (onNav(c === 'BracketLeft' ? -1 : 1) !== false) { pd(ev); navSwallowed.add(c); return; }
       }
       const id = fId(), code = codeToEvdev(c);
       if (!code || id == null) return;

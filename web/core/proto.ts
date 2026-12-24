@@ -10,8 +10,10 @@ export const MAX_DROP_FILE_BYTES = 128 * M;
 export const MAX_DROP_BATCH_BYTES = 256 * M;
 export const MAX_DROP_FILES = 16;
 export const MAX_CLIP_IMAGE_BYTES = 16 * M;
-export const WS_CLOSE_AUTH_FAILED = 4001, WS_CLOSE_PROTO_MISMATCH = 4002, WS_CLOSE_SUPERSEDED = 4003;
+export const WS_CLOSE_AUTH_FAILED = 4001, WS_CLOSE_PROTO_MISMATCH = 4002, WS_CLOSE_SUPERSEDED = 4003, WS_CLOSE_MAX_CLIENTS = 4004;
 export const BASELINE_PROFILE = 'atlas-h264';
+export type ClientMode = 'workspace' | 'window';
+export interface LaunchFragment { token: string | null; win: 'auto' | number | null; cleanHash: string; }
 
 export interface VideoHeader {
   type: number; flags: number; streamId: number; seq: number;
@@ -23,7 +25,7 @@ export interface LayoutStream { id: number; codec: string; w: number; h: number;
 export interface LayoutTile {
   winId: number; streamId: number; x: number; y: number; w: number; h: number;
   lw: number; lh: number; scale: number; title: string; appId: string;
-  parentWinId: number; focused: boolean; imeActive: boolean; ptrLocked?: boolean;
+  parentWinId: number; focused: boolean; imeActive: boolean; ptrLocked?: boolean; claimed?: boolean;
 }
 export interface PongStats { submitted: number; encoded: number; dropped: number; encLatUs: number; }
 export interface LauncherApp { instId: string; instName: string; appKey: string; name: string; }
@@ -31,6 +33,7 @@ export interface ClientHelloMsg {
   t: 'client_hello'; v: number; auth: string; profiles: string[];
   maxStreams: number; maxTexSize: number; maxFps: number;
   vw?: number; vh?: number; dpr?: number;
+  clientId?: string; mode?: ClientMode; pinWinId?: number;
 }
 export interface ServerHelloMsg { t: 'server_hello'; v: number; profile: string; emitter: string; features: string[]; }
 export interface ErrorMsg { t: 'error'; code: number; msg: string; }
@@ -47,7 +50,7 @@ export interface ClipboardMsg { t: 'clipboard'; text: string; seq: number; }
 export interface ClipboardImgMsg { t: 'clipboard_img'; seq: number; mime: string; size: number; }
 export interface PingMsg { t: 'ping'; t0: number; }
 export interface PongMsg { t: 'pong'; t0: number; serverUs?: number; stats?: PongStats; }
-export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; }
+export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; mode?: ClientMode; }
 export interface AppListReqMsg { t: 'app_list_req'; }
 export interface AppListMsg { t: 'app_list'; enabled: boolean; reason?: string; apps: LauncherApp[]; }
 export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string; }
@@ -89,6 +92,40 @@ export function parseTokenFragment(hash: string): string | null {
     const v = m && decodeURIComponent(m[1]).trim();
     return v && !/\s/.test(v) ? v : null;
   } catch { return null; }
+}
+
+export const isValidClientId = (s: string): boolean => typeof s === 'string' && /^[0-9a-f]{16,32}$/.test(s);
+
+export function parseLaunchFragment(hash: string): LaunchFragment {
+  let token: string | null = null, win: 'auto' | number | null = null, mse = false;
+  const raw = (hash || '').replace(/^#/, '');
+  for (const part of raw.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    if (eq < 1) continue;
+    const k = part.slice(0, eq), vRaw = part.slice(eq + 1);
+    if (k === 'token') {
+      try {
+        const v = decodeURIComponent(vRaw).trim();
+        if (v && !/\s/.test(v)) token = v;
+      } catch {}
+    } else if (k === 'win') {
+      try {
+        const v = decodeURIComponent(vRaw).trim().toLowerCase();
+        if (v === 'auto') win = 'auto';
+        else if (/^[1-9]\d*$/.test(v)) {
+          const n = Number(v);
+          if (Number.isSafeInteger(n) && n > 0) win = n;
+        }
+      } catch {}
+    } else if (k === 'mse' && vRaw === '1') {
+      mse = true;
+    }
+  }
+  const kept: string[] = [];
+  if (win != null) kept.push('win=' + win);
+  if (mse) kept.push('mse=1');
+  return { token, win, cleanHash: kept.length ? '#' + kept.join('&') : '' };
 }
 
 export function isAllowedCastWsOrigin(
@@ -164,6 +201,8 @@ const ALL_SPECS: Record<string, string> = {
   app_launch_ack: 'instId:s appKey:s ok:b msg:s',
 };
 
+const isMode = (v: unknown) => v === 'workspace' || v === 'window';
+
 export function validateControlMessage(raw: unknown): ControlMessage | null {
   if (!isObj(raw) || typeof raw.t !== 'string') return null;
   const spec = ALL_SPECS[raw.t];
@@ -171,16 +210,23 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
   if (raw.t === 'client_hello' && (
     (raw.vw !== undefined && (!isNum(raw.vw) || raw.vw < 0)) ||
     (raw.vh !== undefined && (!isNum(raw.vh) || raw.vh < 0)) ||
-    (raw.dpr !== undefined && (!isNum(raw.dpr) || raw.dpr <= 0))
+    (raw.dpr !== undefined && (!isNum(raw.dpr) || raw.dpr <= 0)) ||
+    (raw.clientId !== undefined && typeof raw.clientId !== 'string') ||
+    (raw.mode !== undefined && !isMode(raw.mode)) ||
+    (raw.pinWinId !== undefined && (!isNum(raw.pinWinId) || raw.pinWinId < 0))
   )) return null;
   if (raw.t === 'viewport' && (
     (raw.w as number) < 0 || (raw.h as number) < 0 || (raw.dpr as number) <= 0 ||
-    (raw.cols !== 1 && raw.cols !== 2)
+    (raw.cols !== 1 && raw.cols !== 2) ||
+    (raw.mode !== undefined && !isMode(raw.mode))
   )) return null;
   if (raw.t === 'layout' && (
     !Array.isArray(raw.streams) || !Array.isArray(raw.tiles) ||
     !raw.streams.every((s) => hasShape(s, STREAM_SPEC) && (s as any).id > 0) ||
-    !raw.tiles.every((t) => hasShape(t, TILE_SPEC) && (t as any).streamId >= 0 && ((t as any).ptrLocked === undefined || typeof (t as any).ptrLocked === 'boolean'))
+    !raw.tiles.every((t) =>
+      hasShape(t, TILE_SPEC) && (t as any).streamId >= 0 &&
+      ((t as any).ptrLocked === undefined || typeof (t as any).ptrLocked === 'boolean') &&
+      ((t as any).claimed === undefined || typeof (t as any).claimed === 'boolean'))
   )) return null;
   if (raw.t === 'app_list' && (
     (raw.reason !== undefined && typeof raw.reason !== 'string') ||

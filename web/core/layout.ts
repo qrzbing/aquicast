@@ -12,7 +12,7 @@ export interface WindowFrame {
   winId: number; streamId: number;
   lw: number; lh: number; scale: number;
   title: string; appId: string; parentWinId: number;
-  focused: boolean; imeActive: boolean; ptrLocked: boolean;
+  focused: boolean; imeActive: boolean; ptrLocked: boolean; claimed: boolean;
 }
 export interface LayoutDiff {
   addedStreams: LayoutStream[]; updatedStreams: LayoutStream[]; removedStreams: number[];
@@ -127,7 +127,7 @@ export function commitLayout(s: LayoutState, msg: LayoutMsg, vp: Viewport): numb
     const f = W.get(t.winId), d: WindowFrame = {
       winId: t.winId, streamId: t.streamId, lw: t.lw, lh: t.lh, scale: t.scale,
       title: t.title, appId: t.appId, parentWinId: t.parentWinId,
-      focused: t.focused, imeActive: t.imeActive, ptrLocked: !!t.ptrLocked,
+      focused: t.focused, imeActive: t.imeActive, ptrLocked: !!t.ptrLocked, claimed: !!t.claimed,
     };
     if (f) Object.assign(f, d);
     else W.set(t.winId, d), s._order.push(t.winId), added.push(t.winId);

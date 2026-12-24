@@ -3,8 +3,8 @@
 // Pure logic: zero DOM or browser APIs.
 
 import {
-  PROTOCOL_VERSION, WS_CLOSE_AUTH_FAILED, WS_CLOSE_SUPERSEDED,
-  type ClientHelloMsg, type ControlMessage, type KeyframeReqMsg, type PingMsg, type PongMsg,
+  PROTOCOL_VERSION, WS_CLOSE_AUTH_FAILED, WS_CLOSE_MAX_CLIENTS,
+  type ClientHelloMsg, type ClientMode, type ControlMessage, type KeyframeReqMsg, type PingMsg, type PongMsg,
 } from './proto.ts';
 
 export const AUTH_TIMEOUT_MS = 3000, PING_INTERVAL_MS = 2000, PONG_TIMEOUT_MS = 8000;
@@ -14,6 +14,7 @@ export type SessionState = 'disconnected' | 'connecting' | 'authenticating' | 'c
 export interface ClientViewport { vw?: number; vh?: number; dpr?: number; }
 export interface ClientCaps extends ClientViewport {
   profiles: string[]; maxStreams: number; maxTexSize: number; maxFps: number;
+  clientId?: string; mode?: ClientMode; pinWinId?: number;
 }
 export interface SessionStats {
   fps: number; rttMs: number; encLatUs: number; kbps: number;
@@ -27,7 +28,7 @@ export interface Session {
   _kf: Map<number, number>; _stall: Map<number, number>;
 }
 
-const isFatal = (c: number) => c >= WS_CLOSE_AUTH_FAILED && c <= WS_CLOSE_SUPERSEDED;
+const isFatal = (c: number) => c >= WS_CLOSE_AUTH_FAILED && c <= WS_CLOSE_MAX_CLIENTS;
 const fail = (s: Session, err: string) => (s._state = 'error', s._err = err), mp = () => new Map<number, number>();
 
 export const createSession = (): Session => ({
@@ -59,6 +60,9 @@ export const sessionOnOpen = (
   if (vw != null) m.vw = vw;
   if (vh != null) m.vh = vh;
   if (dpr != null) m.dpr = dpr;
+  if (caps.clientId) m.clientId = caps.clientId;
+  if (caps.mode) m.mode = caps.mode;
+  if (caps.pinWinId != null && Number.isFinite(caps.pinWinId) && caps.pinWinId > 0) m.pinWinId = caps.pinWinId;
   return m;
 };
 

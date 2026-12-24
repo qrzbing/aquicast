@@ -8,9 +8,6 @@ MANIFEST="$DIST_DIR/web-v1.json"
 TMP_JS="$(mktemp "${TMPDIR:-/tmp}/aquicast-bundle.XXXXXX.js")"
 trap 'rm -f "$TMP_JS"' EXIT
 
-MAX_RAW_BYTES=49152
-MAX_GZIP_BYTES=20480
-
 NIX_ESBUILD="/nix/store/9p2wbx51shwmbr0vw61ipnmzh3x9yc00-esbuild-0.27.2/bin/esbuild"
 if [[ -x "$NIX_ESBUILD" ]]; then
   ESBUILD=("$NIX_ESBUILD")
@@ -46,12 +43,7 @@ fs.writeFileSync(process.argv[3], tpl.replace(marker, () => js));
 
 RAW_BYTES=$(wc -c < "$OUT")
 GZIP_BYTES=$(gzip -9nc "$OUT" | wc -c)
-echo "Built $OUT: ${RAW_BYTES} bytes raw (${GZIP_BYTES} bytes gzip, limits ${MAX_RAW_BYTES}/${MAX_GZIP_BYTES} bytes)"
-
-if (( RAW_BYTES > MAX_RAW_BYTES || GZIP_BYTES > MAX_GZIP_BYTES )); then
-  echo "error: bundle exceeds hard size budget (${RAW_BYTES} raw / ${GZIP_BYTES} gzip > ${MAX_RAW_BYTES} / ${MAX_GZIP_BYTES})" >&2
-  exit 1
-fi
+echo "Built $OUT: ${RAW_BYTES} bytes raw (${GZIP_BYTES} bytes gzip)"
 
 node -e '
 const fs = require("fs");

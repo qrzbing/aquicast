@@ -331,6 +331,7 @@ All side-channel endpoints (`POST /drop`, `POST /clip/image`, `GET /clip/image`)
 - **Bearer authentication only**: Clients MUST send `Authorization: Bearer <32-hex-token>`. Tokens MUST NEVER be passed in URL query strings (`?token=`). Emitters verify the token in constant time and reject invalid/missing credentials with `401 Unauthorized`.
 - **Origin / Host validation**: Emitters MUST enforce the exact same strict `Origin` / `Host` checks as §1.3 (rejecting duplicate `Origin`, literal `"null"`, or cross-origin requests with `403 Forbidden`).
 - **Response hardening headers**: All responses MUST include `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **HTTP status codes**: Emitters use standard status codes across side-channel endpoints: `400` (malformed headers/parameters), `401` (missing/invalid Bearer token), `403` (Origin/Host violation), `404` (missing/stale resource or unknown window), `405` (wrong HTTP method), `408` (upload read timeout), `409` (batch/index conflict), `411` (`Content-Length` required), `413` (payload/batch limit exceeded), `415` (unsupported media type), and `429` (rate/concurrency limit exceeded).
 
 #### 1. Browser → Linux File Drop (`POST /drop`)
 - **Limits**: maximum `128 MiB` (`134217728` bytes) per file, `256 MiB` (`268435456` bytes) total per batch, and `16` files per drop batch. Clients validate these limits before uploading; emitters enforce them server-side (`413 Payload Too Large` / `400 Bad Request`).
@@ -339,34 +340,39 @@ All side-channel endpoints (`POST /drop`, `POST /clip/image`, `GET /clip/image`)
   - `X-Cast-Win`: target `winId` (integer string)
   - `X-Cast-X`: window-local logical drop X coordinate (number string)
   - `X-Cast-Y`: window-local logical drop Y coordinate (number string)
-  - `X-Cast-Name`: percent-encoded UTF-8 filename (`encodeURIComponent(file.name)`)
-  - `X-Cast-Mime`: MIME type string (empty string `""` if unknown)
+  - `X-Cast-Name`: percent-encoded UTF-8 filename (`<= 1024` ASCII bytes, no NUL/CR/LF; clients clamp by Unicode code point while preserving short extensions up to 16 chars)
+  - `X-Cast-Mime`: MIME type string (`<= 256` bytes, no CR/LF/NUL; empty string `""` if unknown)
   - `X-Cast-Count`: total file count in the drop batch (`"1"` for single-file drops, `"2".."16"` for multi-file batches)
-  - `X-Cast-Batch`: 16-char lowercase hex batch identifier (present when `X-Cast-Count > 1`)
+  - `X-Cast-Batch`: `16..32` hex character batch identifier (present when `X-Cast-Count > 1`)
   - `X-Cast-Index`: zero-based file index `"0".."count-1"` (present when `X-Cast-Count > 1`)
 - **Response** (`application/json`):
-  ```json
-  {"ok": true, "accepted": true, "path": "/run/user/0/dnd/a1b2c3d4/photo.png"}
-  ```
-  - When the guest application declines Wayland drag-and-drop (or cannot accept the drop directly), the emitter stages the file(s) on disk and responds with `"accepted": false` and the staged `"path"` (e.g. `"/run/user/0/dnd/..."`). On error, the emitter responds with a non-2xx status and optional `{"ok": false, "msg": "..."}`.
+  - Intermediate file in a multi-file batch (`index < count - 1`):
+    ```json
+    {"ok": true, "staged": true, "index": 0, "count": 3}
+    ```
+  - Final file (`index === count - 1`, or single-file drop):
+    ```json
+    {"ok": true, "delivered": true, "count": 3, "accepted": true, "guestDir": "/run/user/0/dnd/cast-a1b2c3d4"}
+    ```
+  - When the guest application declines Wayland drag-and-drop (or cannot accept the drop directly), the emitter retains the staged file(s) on disk and responds with `"delivered": true, "accepted": false` and `"guestDir"` (e.g. `"/run/user/0/dnd/cast-..."`). On error, the emitter responds with a non-2xx status and optional `{"ok": false, "msg": "..."}`.
 
 #### 2. Browser → Linux Image Clipboard (`POST /clip/image`)
 - **Limits**: payload size MUST be `> 0` and `<= 16 MiB` (`16777216` bytes).
 - **Request**: Raw image bytes as the HTTP body, with headers:
   - `Authorization: Bearer <token>` (required)
   - `Content-Type`: image MIME type (e.g. `image/png`, `image/jpeg`, `image/webp`, or `application/octet-stream` if unknown)
-- **Response** (`application/json`): `200 OK` with `{"ok": true}` on success, or non-2xx with optional `{"ok": false, "msg": "..."}` on failure (`413` if `> 16 MiB`, `415` if unsupported).
+- **Response** (`application/json`): `200 OK` with `{"ok": true, "mime": "image/png", "bytes": 184320}` on success, or non-2xx with optional `{"ok": false, "msg": "..."}` on failure (`413` if `> 16 MiB`, `415` if unsupported).
 
 #### 3. Linux → Browser Image Clipboard (`clipboard_img` + `GET /clip/image`)
 20. **`clipboard_img`** (Emitter → Client, WebSocket JSON control message)
     ```json
     {"t": "clipboard_img", "seq": 5, "mime": "image/png", "size": 184320}
     ```
-    - `seq` (`number`): monotonic clipboard sequence number (`>= 0`).
-    - `mime` (`string`): image MIME type (e.g. `"image/png"`, `"image/jpeg"`, `"image/webp"`).
+    - `seq` (`number`): positive monotonic clipboard sequence number (`>= 1`).
+    - `mime` (`string`): non-empty image MIME type (e.g. `"image/png"`, `"image/jpeg"`, `"image/webp"`).
     - `size` (`number`): payload size in bytes (`1 .. 16777216`).
     - Receiving `clipboard` (text) supersedes any prior `clipboard_img`, and receiving `clipboard_img` supersedes any prior `clipboard` (text) as the active remote clipboard content.
-- **Image fetch (`GET /clip/image?seq=<n>`)**:
-  - Client fetches the image on demand with `Authorization: Bearer <token>` (NEVER `?token=` in the query string).
-  - Emitter responds `200 OK` with the raw image bytes, `Content-Type: <mime>`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`, or `404 Not Found` if `seq` is stale or unavailable.
-  - On `[SecureContext]` browsers with `navigator.clipboard.write` + `ClipboardItem`, clients convert non-PNG blobs to `image/png` before writing `ClipboardItem({ "image/png": pngBlob })`. On non-secure HTTP LAN origins or if clipboard write is rejected, clients display an inline preview modal with right-click copy and download fallback.
+- **Image fetch (`GET /clip/image` / `GET /clip/image?seq=<n>`)**:
+  - Client fetches the image on demand with `Authorization: Bearer <token>` (NEVER `?token=` in the query string). `?seq=<n>` is optional; when provided, the emitter validates freshness and returns `404 Not Found` if `seq` is stale or unavailable (when omitted, returns the current clipboard image if present, else `404`).
+  - Emitter responds `200 OK` with the raw image bytes, `Content-Type: <mime>`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`.
+  - On `[SecureContext]` browsers with `navigator.clipboard.write` + `ClipboardItem`, clients SHOULD invoke `navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlobPromise })])` synchronously within the click gesture (converting non-PNG blobs to `image/png` inside the promise chain) to preserve user activation on Safari and slow-LAN Chromium. On non-secure HTTP LAN origins or if clipboard write is rejected, clients display an inline preview modal with right-click copy and download fallback.

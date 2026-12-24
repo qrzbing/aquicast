@@ -29,6 +29,7 @@ mkdir -p "$DIST_DIR"
   --bundle \
   --minify \
   --mangle-props='^_[a-z]' \
+  --reserve-props='^(id|is|at)$' \
   --format=iife \
   --target=es2022 \
   --legal-comments=none \
@@ -44,7 +45,7 @@ fs.writeFileSync(process.argv[3], tpl.replace(marker, () => js));
 ' "$DIR/template.html" "$TMP_JS" "$OUT"
 
 RAW_BYTES=$(wc -c < "$OUT")
-GZIP_BYTES=$(gzip -9c "$OUT" | wc -c)
+GZIP_BYTES=$(gzip -9nc "$OUT" | wc -c)
 echo "Built $OUT: ${RAW_BYTES} bytes raw (${GZIP_BYTES} bytes gzip, limits ${MAX_RAW_BYTES}/${MAX_GZIP_BYTES} bytes)"
 
 if (( RAW_BYTES > MAX_RAW_BYTES || GZIP_BYTES > MAX_GZIP_BYTES )); then

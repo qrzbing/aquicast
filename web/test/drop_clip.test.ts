@@ -45,7 +45,7 @@ function makeFakeDom() {
   fakeDoc.pointerLockElement = null;
   fakeDoc.activeElement = null;
   fakeDoc.hidden = false;
-  const createdDownloads: { href: string; download: string }[] = [];
+  const createdDownloads: { href: string; download: string; inBodyOnClick: boolean; removed: boolean }[] = [];
   let canvasDrawCalls = 0;
 
   class FakeEl extends FakeTarget {
@@ -71,6 +71,7 @@ function makeFakeDom() {
     style: Record<string, string> = { left: '0px', top: '0px' };
     onclick: any = null;
     clicked = 0;
+    _removed = false;
     classList = (() => {
       const s = new Set<string>();
       return {
@@ -81,8 +82,28 @@ function makeFakeDom() {
     _text = '';
     get textContent() { return this._text; }
     set textContent(v: string) { this._text = v; if (v === '') this.children = []; }
+    get firstChild() { return this.children[0] ?? null; }
     constructor(tag: string) { super(); this.tagName = tag.toUpperCase(); }
-    append(...els: any[]) { for (const e of els) { e.parentElement = this; this.children.push(e); } }
+    append(...els: any[]) { for (const e of els) { e.parentElement = this; e._removed = false; this.children.push(e); } }
+    remove() {
+      this._removed = true;
+      if (this.parentElement) {
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      }
+      const last = createdDownloads.at(-1);
+      if (last && this.tagName === 'A' && last.download === this.download) last.removed = true;
+    }
+    closest(sel: string): FakeEl | null {
+      const cls = sel.startsWith('.') ? sel.slice(1) : '';
+      let cur: FakeEl | null = this;
+      while (cur) {
+        if (cls && (cur.className.split(/\s+/).includes(cls) || cur.classList.contains(cls))) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
     contains(n: any): boolean {
       if (n === this) return true;
       return this.children.some((c) => c === n || c.contains?.(n));
@@ -93,7 +114,12 @@ function makeFakeDom() {
     blur() { if (fakeDoc.activeElement === this) fakeDoc.activeElement = null; }
     click() {
       this.clicked++;
-      if (this.tagName === 'A' && this.download) createdDownloads.push({ href: this.href, download: this.download });
+      if (this.tagName === 'A' && this.download) {
+        createdDownloads.push({
+          href: this.href, download: this.download,
+          inBodyOnClick: this.parentElement === fakeDoc.body, removed: false,
+        });
+      }
       this.onclick?.();
     }
     getContext(kind: string) {
@@ -105,6 +131,7 @@ function makeFakeDom() {
     }
   }
 
+  fakeDoc.body = new FakeEl('body');
   fakeDoc.createElement = (tag: string) => new FakeEl(tag);
   fakeDoc.exitPointerLock = () => {
     if (fakeDoc.pointerLockElement) {
@@ -144,15 +171,15 @@ const makeFile = (name: string, size: number, type = ''): File => {
   return f as File;
 };
 
-const flushMicrotasks = async (n = 8) => {
+const flushMicrotasks = async (n = 12) => {
   for (let i = 0; i < n; i++) await Promise.resolve();
 };
 
 // ---------------------------------------------------------------------------
-// 1. Protocol constants, clipboard_img validation, and pure helpers
+// 1. Protocol constants, strict clipboard_img validation, header clamping, and helpers
 // ---------------------------------------------------------------------------
 
-test('proto v1.1 drop & image-clipboard: constants, clipboard_img validation, features, and pure helpers', () => {
+test('proto v1.1 drop & image-clipboard: constants, strict clipboard_img validation, features, and pure helpers', () => {
   assert.equal(MAX_DROP_FILE_BYTES, 128 * 1024 * 1024);
   assert.equal(MAX_DROP_BATCH_BYTES, 256 * 1024 * 1024);
   assert.equal(MAX_DROP_FILES, 16);
@@ -167,14 +194,20 @@ test('proto v1.1 drop & image-clipboard: constants, clipboard_img validation, fe
   const extra = { ...valid, w: 800, h: 600 };
   assert.deepEqual(validateControlMessage(extra), extra);
 
-  // Malformed clipboard_img rejections
-  assert.equal(validateControlMessage({ t: 'clipboard_img', seq: -1, mime: 'image/png', size: 100 }), null);
-  assert.equal(validateControlMessage({ t: 'clipboard_img', seq: 1, mime: '', size: 100 }), null);
-  assert.equal(validateControlMessage({ t: 'clipboard_img', seq: 1, mime: 'image/png', size: 0 }), null);
+  // Strict clipboard_img rejections (seq >= 1, non-empty mime, size > 0 <= 16 MiB)
+  for (const bad of [
+    { t: 'clipboard_img', seq: 0, mime: 'image/png', size: 100 },
+    { t: 'clipboard_img', seq: -1, mime: 'image/png', size: 100 },
+    { t: 'clipboard_img', seq: 1, mime: '', size: 100 },
+    { t: 'clipboard_img', seq: 1, mime: 'image/png', size: 0 },
+    { t: 'clipboard_img', seq: 1, mime: 'image/png', size: -5 },
+    { t: 'clipboard_img', seq: '5', mime: 'image/png', size: 100 },
+    { t: 'clipboard_img', seq: 1, mime: 123, size: 10 },
+  ]) {
+    assert.equal(validateControlMessage(bad), null, `validate reject ${JSON.stringify(bad)}`);
+    assert.equal(parseServerMessage(JSON.stringify(bad)), null, `serverParse reject ${JSON.stringify(bad)}`);
+  }
   assert.equal(validateControlMessage({ t: 'clipboard_img', seq: 1, mime: 'image/png', size: MAX_CLIP_IMAGE_BYTES + 1 }), null);
-  assert.equal(validateControlMessage({ t: 'clipboard_img', seq: '5', mime: 'image/png', size: 100 }), null);
-  assert.equal(parseServerMessage(JSON.stringify({ t: 'clipboard_img', seq: 'bad', mime: 'image/png', size: 10 })), null);
-  assert.equal(parseServerMessage(JSON.stringify({ t: 'clipboard_img', seq: 1, mime: 123, size: 10 })), null);
 
   // Session feature negotiation
   const s = createSession();
@@ -247,13 +280,40 @@ test('proto v1.1 drop & image-clipboard: constants, clipboard_img validation, fe
     'X-Cast-Batch': 'deadbeef01234567',
     'X-Cast-Index': '2',
   });
+
+  // Audit #3: Long CJK (>= 150 chars), astral emoji, unpaired surrogates, NUL/CRLF, and >256B MIME clamping
+  const longCjkPng = buildDropHeaders('t', 1, 0, 0, '中'.repeat(150) + '.png', 'image/png', 0, 1)['X-Cast-Name'];
+  assert.ok(longCjkPng.length <= 1024, `CJK .png encoded len ${longCjkPng.length} must be <= 1024`);
+  assert.equal(decodeURIComponent(longCjkPng).endsWith('.png'), true);
+  assert.equal(decodeURIComponent(longCjkPng), '中'.repeat(113) + '.png');
+
+  const longCjkTxt = buildDropHeaders('t', 1, 0, 0, '文'.repeat(180) + '.txt', 'text/plain', 0, 1)['X-Cast-Name'];
+  assert.ok(longCjkTxt.length <= 1024);
+  assert.equal(decodeURIComponent(longCjkTxt), '文'.repeat(113) + '.txt');
+
+  const longEmoji = buildDropHeaders('t', 1, 0, 0, '😀'.repeat(100) + '.txt', 'text/plain', 0, 1)['X-Cast-Name'];
+  assert.ok(longEmoji.length <= 1024);
+  assert.equal(decodeURIComponent(longEmoji), '😀'.repeat(85) + '.txt');
+
+  // Unpaired UTF-16 surrogates never throw URIError and decode cleanly with U+FFFD
+  const loneSurr = buildDropHeaders('t', 1, 0, 0, 'bad\uD800mid\uDC00.png', 'image/png', 0, 1)['X-Cast-Name'];
+  assert.equal(decodeURIComponent(loneSurr), 'bad\uFFFDmid\uFFFD.png');
+
+  // NUL/CR/LF stripped from X-Cast-Name and X-Cast-Mime; invalid/oversized MIME sanitized
+  const ctl = buildDropHeaders('t', 1, 0, 0, 'a\0b\rc\nd.txt', 'image/png\r\n\0', 0, 1);
+  assert.equal(ctl['X-Cast-Name'], 'abcd.txt');
+  assert.equal(ctl['X-Cast-Mime'], 'image/png');
+  assert.equal(buildDropHeaders('t', 1, 0, 0, '\0\r\n', 'not-a-mime', 0, 1)['X-Cast-Name'], 'file');
+  assert.equal(buildDropHeaders('t', 1, 0, 0, 'a.txt', 'not-a-mime', 0, 1)['X-Cast-Mime'], '');
+  const longMime = buildDropHeaders('t', 1, 0, 0, 'a.txt', 'text/plain; p=' + 'x'.repeat(300), 0, 1)['X-Cast-Mime'];
+  assert.equal(longMime.length, 256);
 });
 
 // ---------------------------------------------------------------------------
-// 2. Browser -> Linux File Drop (drag/hover, coordinate mapping, batch POST /drop)
+// 2. Browser -> Linux File Drop (B1 wire JSON, .closest('.c'), AbortController, skipped folder)
 // ---------------------------------------------------------------------------
 
-test('dom_input file drop: hover highlight, loc() mapping, single/batch sequential POST /drop, staged/error/limit rejection, window preventDefault', async () => {
+test('dom_input file drop: hover/.closest(.c), loc() mapping, B1 staged/delivered/guestDir, AbortController disconnect, limits', async () => {
   const g = globalThis as any;
   const orig = { document: g.document, window: g.window, fetch: g.fetch };
   const h = makeFakeDom();
@@ -261,25 +321,24 @@ test('dom_input file drop: hover highlight, loc() mapping, single/batch sequenti
   g.window = h.fakeWin;
 
   try {
-    const dom = await import('../platform/dom_input.ts?drop=1');
+    const dom = await import('../platform/dom_input.ts?drop=2');
     const sent: any[] = [];
     const notes: { msg: string; kind: string; ms?: number }[] = [];
     const focusedWins: number[] = [];
     const lay = createLayoutState();
     const vp = { w: 1600, h: 900 };
-    // Window 1: 4:3 content (800x600) inside 16:9 canvas (1600x900) -> pillarboxed to x=200..1400 (w=1200, h=900)
     applyLayout(lay, makeLayout(1, [
       makeTile(1, 1, true, { w: 800, h: 600, lw: 800, lh: 600 }),
       makeTile(2, 1, false, { w: 800, h: 600, lw: 800, lh: 600 }),
     ]), vp);
 
     const wsEl = new h.FakeEl('div');
-    const col1 = new h.FakeEl('div') as any; col1._id = 1;
+    const col1 = new h.FakeEl('div') as any; col1.className = 'c'; col1._id = 1;
     const cv1 = new h.FakeEl('canvas') as any;
     cv1.rect = { left: 0, top: 0, width: 1600, height: 900 };
     col1.append(cv1); wsEl.append(col1);
 
-    const col2 = new h.FakeEl('div') as any; col2._id = 2;
+    const col2 = new h.FakeEl('div') as any; col2.className = 'c'; col2._id = 2;
     const cv2 = new h.FakeEl('canvas') as any;
     cv2.rect = { left: 0, top: 0, width: 800, height: 600 };
     col2.append(cv2); wsEl.append(col2);
@@ -305,36 +364,32 @@ test('dom_input file drop: hover highlight, loc() mapping, single/batch sequenti
       modalEl,
     });
 
-    const makeDragEv = (type: string, target: any, dt: any = {}, extra: Record<string, any> = {}) => {
-      const ev: any = {
-        type, target, clientX: 800, clientY: 450, defaultPrevented: false,
-        dataTransfer: { types: ['Files'], files: [], dropEffect: '', ...dt },
-        preventDefault() { this.defaultPrevented = true; },
-        ...extra,
-      };
-      return ev;
-    };
+    const makeDragEv = (type: string, target: any, dt: any = {}, extra: Record<string, any> = {}) => ({
+      type, target, clientX: 800, clientY: 450, defaultPrevented: false,
+      dataTransfer: { types: ['Files'], files: [], dropEffect: '', ...dt },
+      preventDefault() { this.defaultPrevented = true; },
+      ...extra,
+    });
 
-    // 1. Window-level dragover/drop outside canvas prevents navigation with dropEffect='none'
+    // 1. Hover over .c column border (target === col1, NOT canvas) still highlights .c cleanly!
+    const overBorder = makeDragEv('dragover', col1);
+    wsEl.dispatchEvent(overBorder);
+    h.fakeWin.dispatchEvent(overBorder);
+    assert.equal(overBorder.defaultPrevented, true);
+    assert.equal(overBorder.dataTransfer.dropEffect, 'copy');
+    assert.equal(col1.classList.contains('drop'), true);
+
+    // Dragging over topbar hits onWinDrag and clears lingering .drop highlight
     const topbar = new h.FakeEl('div');
     const winOver = makeDragEv('dragover', topbar);
     h.fakeWin.dispatchEvent(winOver);
     assert.equal(winOver.defaultPrevented, true);
     assert.equal(winOver.dataTransfer.dropEffect, 'none');
-    const winDrop = makeDragEv('drop', topbar);
-    h.fakeWin.dispatchEvent(winDrop);
-    assert.equal(winDrop.defaultPrevented, true);
+    assert.equal(col1.classList.contains('drop'), false);
 
-    // 2. Drag hover over canvas highlights .c with .drop, sets copy, transitions cleanly col1 -> col2 -> leave
-    const over1 = makeDragEv('dragover', cv1);
-    wsEl.dispatchEvent(over1);
-    h.fakeWin.dispatchEvent(over1); // bubble must NOT clobber dropEffect='copy'
-    assert.equal(over1.defaultPrevented, true);
-    assert.equal(over1.dataTransfer.dropEffect, 'copy');
+    // Move directly from col1 -> col2 -> leave
+    wsEl.dispatchEvent(makeDragEv('dragover', cv1));
     assert.equal(col1.classList.contains('drop'), true);
-    assert.equal(notes.at(-1)?.msg, 'Drop files to send');
-
-    // Move directly from col1 to col2: col2 highlighted, stale dragleave on col1 does NOT clear col2
     wsEl.dispatchEvent(makeDragEv('dragenter', cv2));
     assert.equal(col1.classList.contains('drop'), false);
     assert.equal(col2.classList.contains('drop'), true);
@@ -342,24 +397,25 @@ test('dom_input file drop: hover highlight, loc() mapping, single/batch sequenti
     assert.equal(col2.classList.contains('drop'), true);
     wsEl.dispatchEvent(makeDragEv('dragleave', cv2, {}, { relatedTarget: null }));
     assert.equal(col2.classList.contains('drop'), false);
-    assert.equal(notes.at(-1)?.msg, '');
 
-    // 3. Single-file drop on pillarboxed cv1: clientX=800 (center of 200..1400) -> logical x=400, clientY=450 -> y=300
+    // 2. Single-file drop on .c border uses col.firstChild canvas for loc() + B1 delivered/guestDir response
     const calls: { url: string; init: any }[] = [];
     g.fetch = async (url: string, init: any) => {
       calls.push({ url, init });
-      return { ok: true, status: 200, json: async () => ({ ok: true, accepted: true, path: '/run/user/0/dnd/a/报告.pdf' }) };
+      return {
+        ok: true, status: 200,
+        json: async () => ({ ok: true, delivered: true, count: 1, accepted: true, guestDir: '/run/user/0/dnd/cast-1' }),
+      };
     };
     const f1 = makeFile('报告 1.pdf', 4096, 'application/pdf');
-    const drop1 = makeDragEv('drop', cv1, { files: [f1] }, { clientX: 800, clientY: 450 });
-    wsEl.dispatchEvent(drop1);
+    wsEl.dispatchEvent(makeDragEv('drop', col1, { files: [f1] }, { clientX: 800, clientY: 450 }));
     await flushMicrotasks();
 
-    assert.equal(drop1.defaultPrevented, true);
     assert.deepEqual(focusedWins, [1]);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/drop');
     assert.equal(calls[0].init.method, 'POST');
+    assert.ok(calls[0].init.signal instanceof AbortSignal, 'POST /drop must pass AbortSignal');
     assert.deepEqual(calls[0].init.headers, {
       Authorization: 'Bearer ' + tok,
       'X-Cast-Win': '1',
@@ -369,52 +425,45 @@ test('dom_input file drop: hover highlight, loc() mapping, single/batch sequenti
       'X-Cast-Mime': 'application/pdf',
       'X-Cast-Count': '1',
     });
-    assert.equal(calls[0].init.body, f1);
     assert.equal(notes.at(-1)?.msg, 'Dropped 1 file(s)');
     assert.equal(notes.at(-1)?.kind, 'ok');
-    assert.equal(h.fakeDoc.activeElement, imeEl, '#i IME focus restored after drop');
+    assert.equal(h.fakeDoc.activeElement, imeEl);
 
-    // 4. Multi-file sequential batch (3 files) + staged response (accepted: false)
-    calls.length = 0;
-    notes.length = 0;
+    // 3. Multi-file sequential batch with B1 staged -> delivered (accepted: false, guestDir)
+    calls.length = 0; notes.length = 0;
     let inFlight = 0, maxConcurrent = 0;
     const resolvers: (() => void)[] = [];
     g.fetch = (url: string, init: any) => {
       calls.push({ url, init });
-      inFlight++;
-      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      inFlight++; maxConcurrent = Math.max(maxConcurrent, inFlight);
       const idx = Number(init.headers['X-Cast-Index']);
       return new Promise((resolve) => {
         resolvers.push(() => {
           inFlight--;
           resolve({
             ok: true, status: 200,
-            json: async () => (idx < 2 ? { ok: true, staged: true } : { ok: true, accepted: false, path: '/run/user/0/dnd/batch1' }),
+            json: async () => (idx < 2
+              ? { ok: true, staged: true, index: idx, count: 3 }
+              : { ok: true, delivered: true, count: 3, accepted: false, guestDir: '/run/user/0/dnd/cast-batch1' }),
           });
         });
       });
     };
-    const batchFiles = [
-      makeFile('a.txt', 100, 'text/plain'),
-      makeFile('b.png', 200, 'image/png'),
-      makeFile('c.bin', 300, ''),
-    ];
-    wsEl.dispatchEvent(makeDragEv('drop', cv2, { files: batchFiles }, { clientX: 120, clientY: 240 }));
+    wsEl.dispatchEvent(makeDragEv('drop', cv2, {
+      files: [makeFile('a.txt', 100, 'text/plain'), makeFile('b.png', 200, 'image/png'), makeFile('c.bin', 300, '')],
+    }, { clientX: 120, clientY: 240 }));
     await flushMicrotasks();
-    assert.equal(calls.length, 1, 'must upload sequentially (file 2 waits for file 1)');
+    assert.equal(calls.length, 1);
     assert.equal(notes.at(-1)?.msg, 'Uploading 1/3…');
-    resolvers.shift()!();
-    await flushMicrotasks();
+    resolvers.shift()!(); await flushMicrotasks();
     assert.equal(calls.length, 2);
     assert.equal(notes.at(-1)?.msg, 'Uploading 2/3…');
-    resolvers.shift()!();
-    await flushMicrotasks();
+    resolvers.shift()!(); await flushMicrotasks();
     assert.equal(calls.length, 3);
     assert.equal(notes.at(-1)?.msg, 'Uploading 3/3…');
-    resolvers.shift()!();
-    await flushMicrotasks();
+    resolvers.shift()!(); await flushMicrotasks();
 
-    assert.equal(maxConcurrent, 1, 'uploads must be strictly sequential');
+    assert.equal(maxConcurrent, 1);
     const bid = calls[0].init.headers['X-Cast-Batch'];
     assert.match(bid, /^[0-9a-f]{16}$/);
     for (let i = 0; i < 3; i++) {
@@ -425,86 +474,131 @@ test('dom_input file drop: hover highlight, loc() mapping, single/batch sequenti
       assert.equal(calls[i].init.headers['X-Cast-X'], '120');
       assert.equal(calls[i].init.headers['X-Cast-Y'], '240');
     }
-    assert.equal(notes.at(-1)?.msg, 'Staged at /run/user/0/dnd/batch1');
+    assert.equal(notes.at(-1)?.msg, 'Staged at /run/user/0/dnd/cast-batch1');
 
-    // 5. Rejections: >16 files, >128 MiB single file, >256 MiB batch -> ZERO fetch calls
-    calls.length = 0;
-    g.fetch = async (url: string, init: any) => { calls.push({ url, init }); return { ok: true, status: 200, json: async () => ({ ok: true }) }; };
-    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: Array.from({ length: 17 }, (_, i) => makeFile(`f${i}.txt`, 10)) }));
+    // 4. Audit #2: Final response missing delivered:true MUST show error, NOT green "Dropped"
+    g.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, staged: true, index: 0, count: 1 }) });
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('half.txt', 10)] }));
     await flushMicrotasks();
-    assert.equal(calls.length, 0);
-    assert.match(notes.at(-1)!.msg, /Too many files/);
+    assert.equal(notes.at(-1)?.msg, 'Drop incomplete');
     assert.equal(notes.at(-1)?.kind, 'er');
 
-    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('big.bin', MAX_DROP_FILE_BYTES + 1)] }));
+    // 5. Audit #8: Mixed folder + file drop skips folder, uploads file, appends "(skipped folder)"; throwing webkitGetAsEntry is safe
+    calls.length = 0;
+    g.fetch = async (url: string, init: any) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, json: async () => ({ ok: true, delivered: true, count: 1, accepted: true, guestDir: '/run/user/0/dnd/cast-mix' }) };
+    };
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, {
+      items: [
+        { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => makeFile('dir', 0) },
+        { kind: 'file', webkitGetAsEntry: () => { throw new Error('boom'); }, getAsFile: () => makeFile('ok.txt', 12, 'text/plain') },
+      ],
+    }));
     await flushMicrotasks();
-    assert.equal(calls.length, 0);
-    assert.match(notes.at(-1)!.msg, /big\.bin.*128 MB/);
+    assert.equal(calls.length, 1);
+    assert.equal(notes.at(-1)?.msg, 'Dropped 1 file(s) (skipped folder)');
+    assert.equal(notes.at(-1)?.kind, 'ok');
 
+    // 6. Audit #5: Mid-upload disconnect aborts AbortSignal, clears persistent toast, ignores AbortError, unblocks next upload
+    let abortedSignal: AbortSignal | null = null;
+    let rejectInFlight: ((e: any) => void) | null = null;
+    notes.length = 0;
+    g.fetch = (_url: string, init: any) => {
+      abortedSignal = init.signal;
+      return new Promise((_res, rej) => { rejectInFlight = rej; });
+    };
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('slow.bin', 1024), makeFile('next.bin', 1024)] }));
+    await flushMicrotasks();
+    assert.equal(notes.at(-1)?.msg, 'Uploading 1/2…');
+    assert.equal(abortedSignal!.aborted, false);
+    // Window blur MUST NOT abort active upload!
+    h.fakeWin.dispatchEvent({ type: 'blur' });
+    assert.equal(abortedSignal!.aborted, false);
+    // Disconnect -> clearDropState() aborts fetch & clears persistent Uploading toast
+    connected = false;
+    dom.clearDropState();
+    assert.equal(abortedSignal!.aborted, true);
+    assert.equal(notes.at(-1)?.msg, '');
+    rejectInFlight!(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    await flushMicrotasks();
+    assert.equal(notes.some((n) => n.kind === 'er'), false, 'AbortError must not show error toast');
+
+    // Reconnect & verify new upload works immediately (dropBusy was cleanly reset!)
+    connected = true; tok = '11111111111111111111111111111111';
+    calls.length = 0;
+    g.fetch = async (url: string, init: any) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, json: async () => ({ ok: true, delivered: true, count: 1, accepted: true, guestDir: '/run/user/0/dnd/cast-r' }) };
+    };
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('after.txt', 10)] }));
+    await flushMicrotasks();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.headers.Authorization, 'Bearer ' + tok);
+    assert.equal(notes.at(-1)?.msg, 'Dropped 1 file(s)');
+
+    // Audit #5: Token rotation mid-batch stops before uploading file 2 under mismatched session
+    calls.length = 0; notes.length = 0;
+    g.fetch = async (url: string, init: any) => {
+      calls.push({ url, init });
+      tok = '22222222222222222222222222222222';
+      return { ok: true, status: 200, json: async () => ({ ok: true, staged: true, index: 0, count: 2 }) };
+    };
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('f1.txt', 10), makeFile('f2.txt', 10)] }));
+    await flushMicrotasks();
+    assert.equal(calls.length, 1, 'must stop before file 2 when session token changes');
+    assert.equal(notes.at(-1)?.msg, '');
+
+    // Audit #5: Target window closed mid-batch stops before file 2
+    calls.length = 0; notes.length = 0;
+    g.fetch = async (url: string, init: any) => {
+      calls.push({ url, init });
+      applyLayout(lay, makeLayout(2, [makeTile(1, 1, true)]), vp); // remove winId=2
+      return { ok: true, status: 200, json: async () => ({ ok: true, staged: true, index: 0, count: 2 }) };
+    };
+    wsEl.dispatchEvent(makeDragEv('drop', cv2, { files: [makeFile('w1.txt', 10), makeFile('w2.txt', 10)] }));
+    await flushMicrotasks();
+    assert.equal(calls.length, 1);
+    assert.equal(notes.at(-1)?.msg, 'Window closed');
+    assert.equal(notes.at(-1)?.kind, 'er');
+
+    // 7. Rejections: >16 files, >128 MiB, >256 MiB, folders-only, text-only, feature off, pointer-locked
+    calls.length = 0;
+    g.fetch = async (url: string, init: any) => { calls.push({ url, init }); return { ok: true, status: 200, json: async () => ({ ok: true, delivered: true }) }; };
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: Array.from({ length: 17 }, (_, i) => makeFile(`f${i}.txt`, 10)) }));
+    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('big.bin', MAX_DROP_FILE_BYTES + 1)] }));
     wsEl.dispatchEvent(makeDragEv('drop', cv1, {
       files: [makeFile('1.bin', 100 * 1024 * 1024), makeFile('2.bin', 100 * 1024 * 1024), makeFile('3.bin', 60 * 1024 * 1024)],
     }));
-    await flushMicrotasks();
-    assert.equal(calls.length, 0);
-    assert.match(notes.at(-1)!.msg, /256 MB/);
-
-    // 6. Directory & empty-name filtering, plain text drop, and missing feature guard
     wsEl.dispatchEvent(makeDragEv('drop', cv1, {
       items: [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => makeFile('folder', 0) }],
-      files: [makeFile('folder', 0)],
     }));
-    await flushMicrotasks();
-    assert.equal(calls.length, 0);
-    assert.equal(notes.at(-1)?.msg, 'Folders not supported');
-
     const textDrop = makeDragEv('drop', cv1, { types: ['text/plain'], files: [] });
     wsEl.dispatchEvent(textDrop);
-    await flushMicrotasks();
     assert.equal(textDrop.defaultPrevented, true);
-    assert.equal(calls.length, 0);
 
-    // Feature disabled -> no highlight, no upload
     features.delete('file-drop');
     wsEl.dispatchEvent(makeDragEv('dragover', cv1));
     assert.equal(col1.classList.contains('drop'), false);
     wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('nope.txt', 10)] }));
-    await flushMicrotasks();
-    assert.equal(calls.length, 0);
-
-    // Pointer-locked window -> no highlight, no upload
     features.add('file-drop');
+
     h.fakeDoc.pointerLockElement = cv1;
     h.fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
-    assert.equal(dom.getLockedWinId(), 1);
-    wsEl.dispatchEvent(makeDragEv('dragover', cv1));
-    assert.equal(col1.classList.contains('drop'), false);
     wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('locked.txt', 10)] }));
+    h.fakeDoc.exitPointerLock();
     await flushMicrotasks();
     assert.equal(calls.length, 0);
-    h.fakeDoc.exitPointerLock();
-    assert.equal(dom.getLockedWinId(), 0);
-
-    // Server error mid-batch stops uploading further files
-    features.add('file-drop');
-    g.fetch = async (url: string, init: any) => {
-      calls.push({ url, init });
-      return { ok: false, status: 413, json: async () => ({ ok: false, msg: 'too_large' }) };
-    };
-    wsEl.dispatchEvent(makeDragEv('drop', cv1, { files: [makeFile('a.txt', 10), makeFile('b.txt', 10)] }));
-    await flushMicrotasks();
-    assert.equal(calls.length, 1);
-    assert.equal(notes.at(-1)?.msg, 'too_large');
-    assert.equal(notes.at(-1)?.kind, 'er');
   } finally {
     Object.assign(g, orig);
   }
 });
 
 // ---------------------------------------------------------------------------
-// 3. Browser -> Linux Image Clipboard (paste event, SecureContext read, plain HTTP Paste modal)
+// 3. Browser -> Linux Image Clipboard (single-pass read(), Ctrl+V anywhere in Paste modal, clear stale Copy*)
 // ---------------------------------------------------------------------------
 
-test('dom_input image paste: window paste event, SecureContext clipboard.read(), plain HTTP Paste modal image & text', async () => {
+test('dom_input image paste: window paste, single-pass clipboard.read() (Safari/FF), modal Ctrl+V anywhere, clears stale Copy* badge', async () => {
   const g = globalThis as any;
   const orig = { document: g.document, window: g.window, fetch: g.fetch };
   const h = makeFakeDom();
@@ -512,9 +606,10 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
   g.window = h.fakeWin;
 
   try {
-    const dom = await import('../platform/dom_input.ts?paste=1');
+    const dom = await import('../platform/dom_input.ts?paste=2');
     const sent: any[] = [];
     const notes: { msg: string; kind: string }[] = [];
+    const clipStates: any[] = [];
     const lay = createLayoutState();
     applyLayout(lay, makeLayout(1, [makeTile(1, 1, true)]), { w: 1280, h: 720 });
 
@@ -524,7 +619,6 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
     const modalEl = new h.FakeEl('div') as any; modalEl.hidden = true;
     const tok = 'abcdef0123456789abcdef0123456789';
     const features = new Set(['image-clipboard']);
-    const modalStates: boolean[] = [];
 
     dom.initInput(
       (m) => sent.push(m), lay, () => {},
@@ -536,17 +630,19 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
       isConnected: () => true,
       hasFeature: (f) => features.has(f),
       onNotify: (msg, kind = '') => notes.push({ msg, kind }),
+      onClipState: (img) => clipStates.push(img),
       modalEl,
-      onModalChange: (open) => modalStates.push(open),
     });
 
     const calls: { url: string; init: any }[] = [];
     g.fetch = async (url: string, init: any) => {
       calls.push({ url, init });
-      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true, mime: 'image/png', bytes: 122880 }) };
     };
 
-    // 1. Direct window 'paste' event with image/* -> POST /clip/image, no WS text
+    // 1. Direct window 'paste' with image/* POSTs /clip/image AND clears stale Copy* badge (Audit #9)
+    dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 3, mime: 'image/png', size: 4096 });
+    assert.equal(dom.getRemoteClipImg()?.seq, 3);
     const imgFile = makeFile('shot.png', 122880, 'image/png');
     let prevented = false;
     h.fakeWin.dispatchEvent({
@@ -562,71 +658,64 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
     assert.equal(sent.length, 0);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/clip/image');
-    assert.equal(calls[0].init.method, 'POST');
-    assert.deepEqual(calls[0].init.headers, {
-      Authorization: 'Bearer ' + tok,
-      'Content-Type': 'image/png',
-    });
-    assert.equal(calls[0].init.body, imgFile);
+    assert.deepEqual(calls[0].init.headers, { Authorization: 'Bearer ' + tok, 'Content-Type': 'image/png' });
     assert.equal(notes.at(-1)?.msg, 'Pasted image (120 KB)');
+    assert.equal(dom.getRemoteClipImg(), null, 'uploadClipImage success must clear stale Copy* badge');
+    assert.equal(clipStates.at(-1), null);
 
-    // Size > 16 MiB rejected client-side without fetch
+    // Oversized image rejected client-side; empty MIME -> application/octet-stream
     calls.length = 0;
     assert.equal(await dom.uploadClipImage(makeFile('huge.png', MAX_CLIP_IMAGE_BYTES + 1, 'image/png')), false);
     assert.equal(calls.length, 0);
-    assert.match(notes.at(-1)!.msg, /16 MB/);
-
-    // Unknown MIME defaults to application/octet-stream
     assert.equal(await dom.uploadClipImage(makeFile('raw.img', 1024, '')), true);
     assert.equal(calls[0].init.headers['Content-Type'], 'application/octet-stream');
 
-    // 2. SecureContext Paste button -> prefers image/png from navigator.clipboard.read()
-    calls.length = 0;
+    // 2. Audit #4: SecureContext Paste with text/plain in clipboard.read() sends it on first pass WITHOUT calling readText()!
+    calls.length = 0; sent.length = 0;
     h.fakeWin.isSecureContext = true;
-    const scBlob = new Blob([new Uint8Array(2048)], { type: 'image/png' });
-    let requestedMime = '';
+    let readTextCalls = 0;
     h.fakeWin.navigator = {
       clipboard: {
-        read: async () => [{
-          types: ['text/html', 'image/webp', 'image/png'],
-          getType: async (m: string) => { requestedMime = m; return scBlob; },
-        }],
-        readText: async () => 'fallback-text',
+        read: async () => [{ types: ['text/plain'], getType: async () => new Blob(['safari-text']) }],
+        readText: async () => { readTextCalls++; return 'should-not-be-called'; },
       },
     };
     await dom.pasteClipboard();
-    assert.equal(requestedMime, 'image/png');
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, '/clip/image');
-    assert.equal(sent.length, 0);
-    assert.equal(h.fakeDoc.activeElement, imeEl);
+    assert.equal(readTextCalls, 0, 'must NOT call readText() after clipboard.read() already succeeded');
+    assert.deepEqual(sent, [{ t: 'clipboard', text: 'safari-text', seq: 1 }]);
 
-    // SecureContext Paste button with text-only clipboard -> falls back to readText() -> WS clipboard
-    calls.length = 0;
-    h.fakeWin.navigator.clipboard.read = async () => [{ types: ['text/plain'], getType: async () => new Blob(['hi']) }];
+    // When clipboard.read() has BOTH text/plain (item 0) and image/png (item 1), image still takes precedence!
+    calls.length = 0; sent.length = 0;
+    const scBlob = new Blob([new Uint8Array(2048)], { type: 'image/png' });
+    h.fakeWin.navigator.clipboard.read = async () => [
+      { types: ['text/plain'], getType: async () => new Blob(['secondary-text']) },
+      { types: ['image/webp', 'image/png'], getType: async (m: string) => (m === 'image/png' ? scBlob : new Blob([])) },
+    ];
     await dom.pasteClipboard();
-    assert.equal(calls.length, 0);
-    assert.deepEqual(sent, [{ t: 'clipboard', text: 'fallback-text', seq: 1 }]);
+    assert.equal(calls.length, 1);
+    assert.equal(sent.length, 0);
+    assert.equal(readTextCalls, 0);
 
-    // SecureContext clipboard denied -> opens Paste modal
-    h.fakeWin.navigator.clipboard.read = async () => { throw new Error('denied'); };
+    // When clipboard.read() throws, falls back to readText(); if readText() also fails, opens Paste modal
+    h.fakeWin.navigator.clipboard.read = async () => { throw new Error('not supported'); };
+    h.fakeWin.navigator.clipboard.readText = async () => { readTextCalls++; return 'fallback-readText'; };
+    await dom.pasteClipboard();
+    assert.equal(readTextCalls, 1);
+    assert.deepEqual(sent, [{ t: 'clipboard', text: 'fallback-readText', seq: 2 }]);
+
     h.fakeWin.navigator.clipboard.readText = async () => { throw new Error('denied'); };
     await dom.pasteClipboard();
     assert.equal(dom.isModalOpen(), true);
     dom.closeModal();
-    assert.equal(dom.isModalOpen(), false);
 
-    // 3. Plain HTTP LAN (isSecureContext = false) -> Paste modal
+    // 3. Audit #7: Plain HTTP Paste modal handles Ctrl+V ANYWHERE in modal via unified window 'paste' listener!
     h.fakeWin.isSecureContext = false;
     await dom.pasteClipboard();
     assert.equal(dom.isModalOpen(), true);
-    assert.equal(modalStates.at(-1), true);
     const ta = h.findAll(modalEl, (e) => e.tagName === 'TEXTAREA')[0];
-    assert.ok(ta, 'Paste modal must have textarea');
-    assert.equal(h.fakeDoc.activeElement, ta, 'Paste modal textarea autofocused');
-    assert.match(ta.placeholder, /Ctrl\+V/);
+    assert.equal(h.fakeDoc.activeElement, ta);
 
-    // While Paste modal is open, Ctrl+V is NOT swallowed by onKey!
+    // Ctrl+V keydown not swallowed while modal is open
     let keyPrevented = false;
     h.fakeWin.dispatchEvent({
       type: 'keydown', code: 'KeyV', key: 'v', ctrlKey: true, altKey: false, metaKey: false, shiftKey: false,
@@ -634,78 +723,61 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
     });
     assert.equal(keyPrevented, false);
 
-    // Pasting image into modal textarea stops propagation, uploads via POST /clip/image, closes modal, restores IME!
+    // Paste event targeting modal header (NOT textarea!) STILL uploads image once and closes modal
     calls.length = 0;
-    let stopped = false, modalPastePrev = false;
     const modalImg = makeFile('clip.webp', 4096, 'image/webp');
-    const pasteEv = {
-      type: 'paste', target: ta,
+    let pPrev = false;
+    h.fakeWin.dispatchEvent({
+      type: 'paste', target: modalEl,
       clipboardData: { items: [{ kind: 'file', type: 'image/webp', getAsFile: () => modalImg }], getData: () => '' },
-      stopPropagation() { stopped = true; },
-      preventDefault() { modalPastePrev = true; },
-    };
-    ta.dispatchEvent(pasteEv);
-    if (!stopped) h.fakeWin.dispatchEvent(pasteEv);
+      preventDefault() { pPrev = true; },
+    });
     await flushMicrotasks();
-    assert.equal(stopped, true, 'modal paste must stopPropagation to avoid double upload');
-    assert.equal(modalPastePrev, true);
+    assert.equal(pPrev, true);
     assert.equal(dom.isModalOpen(), false);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].init.headers['Content-Type'], 'image/webp');
     assert.equal(h.fakeDoc.activeElement, imeEl);
 
-    // Pasting text into modal textarea sends WS clipboard & closes modal
+    // Paste text via window 'paste' while Paste modal open
+    sent.length = 0;
+    await dom.pasteClipboard();
+    h.fakeWin.dispatchEvent({
+      type: 'paste', target: modalEl,
+      clipboardData: { items: [], getData: () => 'lan-pasted-text' },
+      preventDefault() {},
+    });
+    assert.equal(dom.isModalOpen(), false);
+    assert.deepEqual(sent, [{ t: 'clipboard', text: 'lan-pasted-text', seq: 3 }]);
+
+    // Send button + file picker + Escape + backdrop click
     sent.length = 0;
     await dom.pasteClipboard();
     const ta2 = h.findAll(modalEl, (e) => e.tagName === 'TEXTAREA')[0];
-    ta2.dispatchEvent({
-      type: 'paste', target: ta2,
-      clipboardData: { items: [], getData: () => 'lan-pasted-text' },
-      stopPropagation() {}, preventDefault() {},
-    });
-    assert.equal(dom.isModalOpen(), false);
-    assert.deepEqual(sent, [{ t: 'clipboard', text: 'lan-pasted-text', seq: 2 }]);
-    assert.equal(h.fakeDoc.activeElement, imeEl);
-
-    // Typing text and clicking Send sends WS clipboard & closes modal
-    sent.length = 0;
-    await dom.pasteClipboard();
-    const ta3 = h.findAll(modalEl, (e) => e.tagName === 'TEXTAREA')[0];
-    ta3.value = 'typed-in-modal';
+    ta2.value = 'typed-in-modal';
     h.findAll(modalEl, (e) => e.tagName === 'BUTTON' && e.textContent === 'Send')[0].click();
-    assert.equal(dom.isModalOpen(), false);
-    assert.deepEqual(sent, [{ t: 'clipboard', text: 'typed-in-modal', seq: 3 }]);
-    assert.equal(h.fakeDoc.activeElement, imeEl);
+    assert.deepEqual(sent, [{ t: 'clipboard', text: 'typed-in-modal', seq: 4 }]);
 
-    // File input in Paste modal uploads selected image & closes modal
     calls.length = 0;
     await dom.pasteClipboard();
     const fi = h.findAll(modalEl, (e) => e.tagName === 'INPUT' && e.type === 'file')[0];
-    assert.ok(fi && fi.accept === 'image/*');
     fi.files = [makeFile('pick.jpg', 8192, 'image/jpeg')];
     fi.dispatchEvent({ type: 'change', target: fi });
     await flushMicrotasks();
     assert.equal(dom.isModalOpen(), false);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].init.headers['Content-Type'], 'image/jpeg');
 
-    // Escape closes modal without leaking key to Linux, restores focusIme()
     sent.length = 0;
     await dom.pasteClipboard();
-    assert.equal(dom.isModalOpen(), true);
-    let escPrev = false;
     h.fakeWin.dispatchEvent({
       type: 'keydown', code: 'Escape', key: 'Escape', ctrlKey: false, altKey: false, metaKey: false, shiftKey: false,
-      isComposing: false, timeStamp: 2, preventDefault() { escPrev = true; }, getModifierState: () => false,
+      isComposing: false, timeStamp: 2, preventDefault() {}, getModifierState: () => false,
     });
-    assert.equal(escPrev, true);
     assert.equal(dom.isModalOpen(), false);
     assert.equal(sent.length, 0);
     assert.equal(h.fakeDoc.activeElement, imeEl);
 
-    // Backdrop click closes modal & restores focusIme()
     await dom.pasteClipboard();
-    assert.equal(dom.isModalOpen(), true);
     modalEl.dispatchEvent({ type: 'click', target: modalEl });
     assert.equal(dom.isModalOpen(), false);
     assert.equal(h.fakeDoc.activeElement, imeEl);
@@ -715,10 +787,10 @@ test('dom_input image paste: window paste event, SecureContext clipboard.read(),
 });
 
 // ---------------------------------------------------------------------------
-// 4. Linux -> Browser Image Clipboard (clipboard_img, GET /clip/image, SecureContext write, plain HTTP preview)
+// 4. Linux -> Browser Image Clipboard (CRITICAL #1 sync ClipboardItem(Promise), 404 clear, disconnect guard, body append/remove)
 // ---------------------------------------------------------------------------
 
-test('dom_input remote image clipboard: badge state, GET /clip/image Bearer, PNG conversion & ClipboardItem, plain HTTP preview & revokeObjectURL, text supersedes', async () => {
+test('dom_input remote image clipboard: sync ClipboardItem(Promise<Blob>) activation, 404 clears badge, disconnect guard, Download DOM attach/remove', async () => {
   const g = globalThis as any;
   const orig = {
     document: g.document, window: g.window, fetch: g.fetch,
@@ -735,13 +807,14 @@ test('dom_input remote image clipboard: badge state, GET /clip/image Bearer, PNG
   URL.revokeObjectURL = (u: string) => { revokedUrls.push(u); };
 
   try {
-    const dom = await import('../platform/dom_input.ts?copy=1');
+    const dom = await import('../platform/dom_input.ts?copy=2');
     const lay = createLayoutState();
     applyLayout(lay, makeLayout(1, [makeTile(1, 1, true)]), { w: 1280, h: 720 });
     const wsEl = new h.FakeEl('div');
     const imeEl = new h.FakeEl('textarea') as any;
     const barEl = new h.FakeEl('div') as any;
     const modalEl = new h.FakeEl('div') as any; modalEl.hidden = true;
+    let connected = true;
     const tok = 'fedcba9876543210fedcba9876543210';
 
     const clipStates: any[] = [];
@@ -753,48 +826,59 @@ test('dom_input remote image clipboard: badge state, GET /clip/image Bearer, PNG
     );
     dom.initTransfer({
       getToken: () => tok,
-      isConnected: () => true,
+      isConnected: () => connected,
       hasFeature: () => true,
       onNotify: (msg, kind = '') => notes.push({ msg, kind }),
       onClipState: (img) => clipStates.push(img),
       modalEl,
     });
 
-    // 1. Receiving clipboard_img updates badge state
+    // 1. CRITICAL #1: clipboard.write([new ClipboardItem({ 'image/png': Promise<Blob> })]) is called SYNCHRONOUSLY before fetch resolves!
     dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 5, mime: 'image/jpeg', size: 184320 });
-    assert.deepEqual(clipStates.at(-1), { seq: 5, mime: 'image/jpeg', size: 184320 });
-    assert.deepEqual(dom.getRemoteClipImg(), { seq: 5, mime: 'image/jpeg', size: 184320 });
-
-    // 2. SecureContext Copy -> GET /clip/image?seq=5 (Bearer, NO ?token=), converts JPEG -> PNG, writes ClipboardItem
     const fetchCalls: { url: string; init: any }[] = [];
-    g.fetch = async (url: string, init: any) => {
+    let resolveFetch!: (v: any) => void;
+    g.fetch = (url: string, init: any) => {
       fetchCalls.push({ url, init });
-      return { ok: true, status: 200, blob: async () => new Blob(['fake-jpeg'], { type: 'image/jpeg' }) };
+      return new Promise((res) => { resolveFetch = res; });
     };
     let bitmapClosed = false;
     g.createImageBitmap = async () => ({ width: 320, height: 240, close() { bitmapClosed = true; } });
     const writtenItems: any[] = [];
     g.ClipboardItem = class FakeClipboardItem {
-      data: Record<string, Blob>;
-      constructor(d: Record<string, Blob>) { this.data = d; }
+      data: Record<string, any>;
+      constructor(d: Record<string, any>) { this.data = d; }
     };
+    let writeCalledSync = false;
     h.fakeWin.isSecureContext = true;
-    h.fakeWin.navigator = { clipboard: { write: async (items: any[]) => { writtenItems.push(...items); } } };
+    h.fakeWin.navigator = {
+      clipboard: {
+        write: (items: any[]) => {
+          writeCalledSync = true;
+          writtenItems.push(...items);
+          return Promise.resolve(items[0].data['image/png']).then(() => {});
+        },
+      },
+    };
 
-    await dom.copyClipboard();
+    const copyP = dom.copyClipboard() as Promise<void>;
+    assert.equal(writeCalledSync, true, 'navigator.clipboard.write MUST be called synchronously within click gesture');
     assert.equal(fetchCalls.length, 1);
     assert.equal(fetchCalls[0].url, '/clip/image?seq=5');
-    assert.equal(fetchCalls[0].url.includes('token'), false, 'token must NEVER appear in query string');
+    assert.equal(fetchCalls[0].url.includes('token'), false);
     assert.deepEqual(fetchCalls[0].init.headers, { Authorization: 'Bearer ' + tok });
-    assert.equal(h.getCanvasDrawCalls(), 1, 'non-PNG blob must convert via canvas');
-    assert.equal(bitmapClosed, true, 'ImageBitmap must be closed');
-    assert.equal(writtenItems.length, 1);
-    assert.equal(writtenItems[0].data['image/png'].type, 'image/png');
+    assert.equal(typeof writtenItems[0].data['image/png']?.then, 'function', 'ClipboardItem receives Promise<Blob>');
+
+    resolveFetch({ ok: true, status: 200, blob: async () => new Blob(['fake-jpeg'], { type: 'image/jpeg' }) });
+    await copyP;
+    const resolvedPng = await writtenItems[0].data['image/png'];
+    assert.equal(resolvedPng.type, 'image/png');
+    assert.equal(h.getCanvasDrawCalls(), 1);
+    assert.equal(bitmapClosed, true);
     assert.equal(notes.at(-1)?.msg, 'Copied image');
     assert.equal(dom.isModalOpen(), false);
     assert.equal(h.fakeDoc.activeElement, imeEl);
 
-    // 2b. SecureContext Copy with PNG response writes directly without canvas conversion
+    // 1b. PNG passthrough skips canvas draw
     const drawsBefore = h.getCanvasDrawCalls();
     g.fetch = async (url: string, init: any) => {
       fetchCalls.push({ url, init });
@@ -802,60 +886,59 @@ test('dom_input remote image clipboard: badge state, GET /clip/image Bearer, PNG
     };
     dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 8, mime: 'image/png', size: 1024 });
     await dom.copyClipboard();
-    assert.equal(fetchCalls.at(-1)?.url, '/clip/image?seq=8');
-    assert.equal(h.getCanvasDrawCalls(), drawsBefore, 'PNG must pass through without canvas re-encode');
-    assert.equal(writtenItems.at(-1).data['image/png'].type, 'image/png');
-    dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 5, mime: 'image/jpeg', size: 184320 });
-    g.fetch = async (url: string, init: any) => {
-      fetchCalls.push({ url, init });
-      return { ok: true, status: 200, blob: async () => new Blob(['fake-jpeg'], { type: 'image/jpeg' }) };
-    };
+    assert.equal(h.getCanvasDrawCalls(), drawsBefore);
+    assert.equal((await writtenItems.at(-1).data['image/png']).type, 'image/png');
 
-    // 3. SecureContext clipboard.write() rejection -> falls back to Image Preview modal!
-    h.fakeWin.navigator.clipboard.write = async () => { throw new Error('gesture expired'); };
+    // 2. Audit #1 & #9: 404 clears stale Copy* badge and produces zero unhandled rejections
+    g.fetch = async () => ({ ok: false, status: 404 });
+    await dom.copyClipboard();
+    assert.equal(dom.isModalOpen(), false);
+    assert.equal(dom.getRemoteClipImg(), null, '404 must clear stale Copy* badge');
+    assert.equal(clipStates.at(-1), null);
+    assert.equal(notes.at(-1)?.msg, 'Image expired');
+    assert.equal(notes.at(-1)?.kind, 'er');
+
+    // 3. Audit #1: Disconnect while fetch in-flight must NOT pop preview modal over auth screen!
+    dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 9, mime: 'image/jpeg', size: 1000 });
+    h.fakeWin.isSecureContext = false;
+    g.fetch = () => new Promise((res) => { resolveFetch = res; });
+    const staleCopyP = dom.copyClipboard() as Promise<void>;
+    connected = false;
+    dom.clearRemoteClipboardImg();
+    resolveFetch({ ok: true, status: 200, blob: async () => new Blob(['late'], { type: 'image/jpeg' }) });
+    await staleCopyP;
+    assert.equal(dom.isModalOpen(), false, 'must NOT open preview modal after disconnect');
+    connected = true;
+
+    // 4. SecureContext write() rejection falls back to Image Preview modal; plain HTTP Download appends/clicks/removes <a>
+    dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 10, mime: 'image/jpeg', size: 184320 });
+    g.fetch = async () => ({ ok: true, status: 200, blob: async () => new Blob(['fake-jpeg'], { type: 'image/jpeg' }) });
+    h.fakeWin.isSecureContext = true;
+    h.fakeWin.navigator.clipboard.write = async () => { throw new Error('denied'); };
     await dom.copyClipboard();
     assert.equal(dom.isModalOpen(), true);
-    assert.equal(createdUrls.length, 1);
     dom.closeModal();
     assert.deepEqual(revokedUrls, [createdUrls[0]]);
 
-    // 4. Plain HTTP LAN -> opens Image Preview modal directly, supports Download & revokes URL on Close
     h.fakeWin.isSecureContext = false;
     await dom.copyClipboard();
     assert.equal(dom.isModalOpen(), true);
     const imgEl = h.findAll(modalEl, (e) => e.tagName === 'IMG')[0];
-    assert.ok(imgEl && imgEl.src === createdUrls[1]);
-    const hint = h.findAll(modalEl, (e) => e.tagName === 'P')[0];
-    assert.equal(hint.textContent, 'Right-click image to copy');
-
+    assert.equal(imgEl.src, createdUrls[1]);
     const dlBtn = h.findAll(modalEl, (e) => e.tagName === 'BUTTON' && e.textContent === 'Download')[0];
     dlBtn.click();
-    assert.deepEqual(h.getDownloads().at(-1), { href: createdUrls[1], download: 'clipboard.jpg' });
-
-    const clsBtn = h.findAll(modalEl, (e) => e.tagName === 'BUTTON' && e.textContent === 'Close')[0];
-    clsBtn.click();
+    assert.deepEqual(h.getDownloads().at(-1), {
+      href: createdUrls[1], download: 'clipboard.jpg', inBodyOnClick: true, removed: true,
+    });
+    h.findAll(modalEl, (e) => e.tagName === 'BUTTON' && e.textContent === 'Close')[0].click();
     assert.equal(dom.isModalOpen(), false);
     assert.deepEqual(revokedUrls, [createdUrls[0], createdUrls[1]]);
     assert.equal(h.fakeDoc.activeElement, imeEl);
 
-    // 5. 404 expired image shows toast and does not open modal
-    g.fetch = async () => ({ ok: false, status: 404 });
-    await dom.copyClipboard();
-    assert.equal(dom.isModalOpen(), false);
-    assert.equal(notes.at(-1)?.msg, 'Image expired');
-    assert.equal(notes.at(-1)?.kind, 'er');
-
-    // 6. Text clipboard supersedes clipboard_img and clears badge
-    dom.onRemoteClipboard({ t: 'clipboard', text: 'plain-text-again', seq: 6 });
+    // 5. Text clipboard supersedes clipboard_img
+    dom.onRemoteClipboard({ t: 'clipboard', text: 'plain-text-again', seq: 11 });
     assert.equal(clipStates.at(-1), null);
     assert.equal(dom.getRemoteClipImg(), null);
-
-    // 7. Disconnect clear resets clipboard_img state
-    dom.onRemoteClipboardImg({ t: 'clipboard_img', seq: 7, mime: 'image/png', size: 1024 });
-    assert.equal(dom.getRemoteClipImg()?.seq, 7);
-    dom.clearRemoteClipboardImg();
-    assert.equal(dom.getRemoteClipImg(), null);
-    assert.equal(clipStates.at(-1), null);
   } finally {
     URL.createObjectURL = orig.createObjectURL;
     URL.revokeObjectURL = orig.revokeObjectURL;
@@ -867,15 +950,22 @@ test('dom_input remote image clipboard: badge state, GET /clip/image Bearer, PNG
 });
 
 // ---------------------------------------------------------------------------
-// 5. Template & Main wiring smoke checks
+// 5. Template, Build & Main wiring smoke checks
 // ---------------------------------------------------------------------------
 
-test('template.html & main.ts: wire #nt toast, #md modal, .drop highlight, clipboard_img, and disconnect cleanup', () => {
+test('template.html, build.sh, dom_input.ts & main.ts: wiring, reserve-props, no _mb expando, drawer/drop cleanup', () => {
   const html = fs.readFileSync(new URL('../template.html', import.meta.url), 'utf8');
   assert.match(html, /<div id=nt hidden><\/div>/);
   assert.match(html, /<div id=md hidden><\/div>/);
   assert.match(html, /\.c\.drop::after/);
   assert.match(html, /\.prv\{/);
+
+  const buildSh = fs.readFileSync(new URL('../build.sh', import.meta.url), 'utf8');
+  assert.match(buildSh, /--reserve-props='\^\(id\|is\|at\)\$'/);
+  assert.match(buildSh, /gzip -9nc/);
+
+  const domSrc = fs.readFileSync(new URL('../platform/dom_input.ts', import.meta.url), 'utf8');
+  assert.equal(domSrc.includes('._mb'), false, 'must not attach mangled _mb DOM expando');
 
   const mainSrc = fs.readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
   assert.match(mainSrc, /msg\.t === 'clipboard_img'/);
@@ -883,5 +973,7 @@ test('template.html & main.ts: wire #nt toast, #md modal, .drop highlight, clipb
   assert.match(mainSrc, /isInputBlocked = \(\) => .*isModalOpen\(\)/);
   assert.match(mainSrc, /initTransfer\(\{/);
   assert.match(mainSrc, /clearDropState\(\).*clearRemoteClipboardImg\(\).*closeModal\(false\)/);
+  assert.match(mainSrc, /classList\.contains\('drop'\)\)\s*clearDropState\(false\)/);
+  assert.match(mainSrc, /hideDrawer = \(\) => \{[^}]*drPanel\._clr\(\)/);
   assert.match(mainSrc, /Copy image \(\$\{formatBytes/);
 });

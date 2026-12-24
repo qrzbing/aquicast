@@ -21,14 +21,19 @@ export const tog = (el: Element, c: string, v?: boolean) => el.classList.toggle(
 export const pd = (e: Event) => e.preventDefault();
 export const tx = (el: Node, s: string) => { el.textContent = s; };
 export const cap = (el: Element, id: number) => { try { el.setPointerCapture(id); } catch {} };
-export const mk = <K extends keyof HTMLElementTagNameMap>(t: K): HTMLElementTagNameMap[K] => D.createElement(t);
+export const mk = <K extends keyof HTMLElementTagNameMap>(t: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
+  const e = D.createElement(t);
+  if (cls) e.className = cls;
+  if (text != null) tx(e, text);
+  return e;
+};
 export const btn = (p: Element, lb: string, fn: () => void): HTMLButtonElement => {
-  const b = mk('button'); tx(b, lb); b.onclick = fn; p.append(b); return b;
+  const b = mk('button', '', lb); b.onclick = fn; p.append(b); return b;
 };
 const cl = (v: number, m: number) => (v < 0 ? 0 : v > m ? m : v), ets = (e: Event) => e.timeStamp | 0, sp = (s: string) => s.split(' ');
 const utf8Len = (s: string) => (s ? enc.encode(s).length : 0);
-const cvElId = (t: EventTarget | null) =>
-  (t as HTMLElement)?.tagName === 'CANVAS' ? ((t as HTMLElement).parentElement as any)?._id || 0 : 0;
+const isCv = (t: any): t is HTMLCanvasElement => t?.tagName === 'CANVAS';
+const cvElId = (t: EventTarget | null) => (isCv(t) ? (t.parentElement as any)?._id || 0 : 0);
 
 export interface RemoteClipImg { seq: number; mime: string; size: number; }
 export interface TransferHooks {
@@ -47,30 +52,34 @@ let imeEl: HTMLTextAreaElement, barEl: HTMLElement;
 let vMod = 0, comp = false, compWinId: number | null = null, copying = false, lastTouch = false, cSeq = 0, lastClip = '';
 let lockedWinId = 0, pendingLockWinId = 0, swallowLockPid: number | null = null, swallowLockBtn = -1;
 let lockFallback = false, sawFallbackErr = false, noUnadj = false, ignoreErrs = 0, lastUnlockAt = 0;
-let _tok: () => string = () => '', _conn: () => boolean = () => false, _feat: (n: string) => boolean = () => false;
-let _note: (m: string, k?: '' | 'ok' | 'er', ms?: number) => void = noop;
-let _onClip: (img: RemoteClipImg | null) => void = noop, _onModal: (open: boolean) => void = noop;
-let _modalEl: HTMLElement | null = null;
-let clipKind: 'text' | 'image' = 'text', lastClipImg: RemoteClipImg | null = null;
-let activeObjUrl = '', dropCol: HTMLElement | null = null, dropHint = false, dropBusy = false;
+let _h: TransferHooks | null = null, modalBoundEl: HTMLElement | null = null, modalKind = 0;
+let lastClipImg: RemoteClipImg | null = null, activeObjUrl = '';
+let dropCol: HTMLElement | null = null, dropHint = false, dropBusy = false, dropAc: AbortController | null = null;
 
-const hasImgClip = () => _conn() && _feat('image-clipboard') && !!_tok();
-const hasFileDrop = () => _conn() && _feat('file-drop') && !!_tok();
-const PNG = 'image/png', isImgMime = (s?: string) => /^image\//i.test(s || '');
+const clrSw = () => { swallowLockPid = null; swallowLockBtn = -1; };
+const tokOf = () => (_h?.isConnected() ? _h.getToken() : '');
+const hasFeat = (f: string) => !!tokOf() && !!_h?.hasFeature(f);
+const modEl = () => _h?.modalEl;
+const arr = <T>(v: Iterable<T> | ArrayLike<T> | null | undefined): T[] => (v ? [...(v as any)] : []);
+const PNG = 'image/png', CIP = 'image-clipboard', CI_LBL = 'Clipboard image';
+const isImgMime = (s?: string) => /^image\//i.test(s || '');
 const isFileOk = (f: any): f is File => !!(f && f.name && f.size >= 0);
-const err = (m: string) => _note(m, 'er', 3500), ok = (m: string) => _note(m, 'ok', 2500);
+const note = (m: string, k: '' | 'ok' | 'er' = '', ms = 2500) => _h?.onNotify(m, k, ms);
+const err = (e: unknown, fb = '') => note(typeof e === 'string' ? e : fb, 'er', 3500), ok = (m: string) => note(m, 'ok');
 const authHdr = (t: string, x?: Record<string, string>) => ({ Authorization: 'Bearer ' + t, ...x });
 const setEff = (e: DragEvent, v: DataTransfer['dropEffect']) => { try { if (e.dataTransfer) e.dataTransfer.dropEffect = v; } catch {} };
 const mimeToExt = (m: string) => {
   const e = (m.split('/')[1] || '').split(/[+;]/)[0].toLowerCase();
   return e === 'jpeg' ? 'jpg' : /^[a-z0-9]{2,5}$/.test(e) ? e : 'png';
 };
-export const isModalOpen = (): boolean => !!(_modalEl && !_modalEl.hidden);
+export const isModalOpen = (): boolean => !!(modEl() && !modEl()!.hidden);
 export const getRemoteClipImg = (): RemoteClipImg | null => lastClipImg;
 export const closeModal = (restoreIme = true): void => {
+  modalKind = 0;
   if (activeObjUrl) { try { URL.revokeObjectURL(activeObjUrl); } catch {} activeObjUrl = ''; }
-  if (_modalEl && !_modalEl.hidden) {
-    _modalEl.hidden = true; tx(_modalEl, ''); _onModal(false);
+  const m = modEl();
+  if (m && !m.hidden) {
+    m.hidden = true; tx(m, ''); _h?.onModalChange?.(false);
     if (restoreIme) focusIme();
   }
 };
@@ -80,21 +89,26 @@ const setDropCol = (col: HTMLElement | null) => {
   dropCol = col;
   if (dropCol) {
     tog(dropCol, 'drop', true);
-    if (!dropBusy) dropHint = true, _note('Drop files to send', '', 0);
+    if (!dropBusy) dropHint = true, note('Drop files to send', '', 0);
   } else if (dropHint) {
     dropHint = false;
-    if (!dropBusy) _note('', '', 0);
+    if (!dropBusy) note('', '', 0);
   }
 };
-export const clearDropState = (): void => setDropCol(null);
+export const clearDropState = (abort = true): void => {
+  if (abort) {
+    dropAc?.abort(); dropAc = null;
+    if (dropBusy) dropBusy = false, note('', '', 0);
+  }
+  setDropCol(null);
+};
 export function initTransfer(h: TransferHooks): void {
   closeModal(false); clearDropState();
-  _tok = h.getToken; _conn = h.isConnected; _feat = h.hasFeature; _note = h.onNotify;
-  _onClip = h.onClipState || noop; _onModal = h.onModalChange || noop; _modalEl = h.modalEl ?? null;
-  clipKind = 'text'; lastClipImg = null; dropBusy = false;
-  if (_modalEl && !(_modalEl as any)._mb) {
-    (_modalEl as any)._mb = 1;
-    on(_modalEl, 'click', (e: MouseEvent) => { if (e.target === _modalEl) closeModal(); });
+  _h = h; lastClipImg = null;
+  const m = h.modalEl;
+  if (m && modalBoundEl !== m) {
+    modalBoundEl = m;
+    on(m, 'click', (e: MouseEvent) => { if (e.target === modEl()) closeModal(); });
   }
 }
 
@@ -142,9 +156,7 @@ export const blurIme = (targetWinId?: number | null): void => {
 };
 
 const onLockFail = (winId: number, unsupported = false) => {
-  lockFallback = false;
-  swallowLockPid = null;
-  swallowLockBtn = -1;
+  lockFallback = false; clrSw();
   if (winId > 0 && lockedWinId !== winId && pendingLockWinId === winId) {
     pendingLockWinId = 0;
     if (unsupported) {
@@ -204,8 +216,7 @@ export const exitPointerLock = (): void => {
 
 export const clearPointerLockState = (): void => {
   lockedWinId = pendingLockWinId = ignoreErrs = lastUnlockAt = 0;
-  swallowLockPid = null;
-  swallowLockBtn = -1;
+  clrSw();
   lockFallback = sawFallbackErr = false;
   lockedBtns.clear();
   lockDenied.clear();
@@ -238,8 +249,8 @@ export function initInput(
   on(W, 'resize', clampIme);
 
   const cvId = (e: Event) => cvElId(e.target);
-  const loc = (e: MouseEvent, id: number) => {
-    const cv = e.target as HTMLCanvasElement, t = getTile(lay, id), r = cv.getBoundingClientRect();
+  const loc = (e: MouseEvent, id: number, cv = e.target as HTMLCanvasElement) => {
+    const t = getTile(lay, id), r = cv.getBoundingClientRect();
     const lw = t?.lw || r.width || 1, lh = t?.lh || r.height || 1;
     const sw = (cv as any)._p ? cv.width : (t?.w || lw);
     const sh = (cv as any)._p ? cv.height : (t?.h || lh);
@@ -283,10 +294,7 @@ export function initInput(
   });
 
   const syncLockedBtns = (winId: number, buttons: number, pid: number, ts: number) => {
-    if (swallowLockPid === pid && swallowLockBtn >= 0 && !(buttons & BTN_MASK[swallowLockBtn])) {
-      swallowLockPid = null;
-      swallowLockBtn = -1;
-    }
+    if (swallowLockPid === pid && swallowLockBtn >= 0 && !(buttons & BTN_MASK[swallowLockBtn])) clrSw();
     for (let i = 0; i < 5; i++) {
       if (swallowLockPid === pid && i === swallowLockBtn) continue;
       const b = mapPointerButton(i), dn = !!(buttons & BTN_MASK[i]);
@@ -306,11 +314,10 @@ export function initInput(
     const curLock = lockedWinId;
     if (curLock > 0 && !touch) {
       if (lv) return;
-      if (k === 'cancel') { if (swallowLockPid === pid) swallowLockPid = null, swallowLockBtn = -1; return; }
-      if (op === 'down') swallowLockPid = null, swallowLockBtn = -1;
+      if (k === 'cancel') { if (swallowLockPid === pid) clrSw(); return; }
+      if (op === 'down') clrSw();
       if (swallowLockPid === pid && op === 'up' && (swallowLockBtn < 0 || e.button === swallowLockBtn)) {
-        swallowLockPid = null;
-        swallowLockBtn = -1;
+        clrSw();
         if (typeof e.buttons === 'number') syncLockedBtns(curLock, e.buttons, pid, ets(e));
         return;
       }
@@ -336,9 +343,9 @@ export function initInput(
     }
     if (!curLock) {
       if (swallowLockPid === pid) {
-        if (op === 'up' || k === 'cancel') { swallowLockPid = null; swallowLockBtn = -1; return; }
+        if (op === 'up' || k === 'cancel') { clrSw(); return; }
         if (op === 'move') return;
-        if (op === 'down') swallowLockPid = null, swallowLockBtn = -1;
+        if (op === 'down') clrSw();
       }
       if (op === 'down' && !touch && !isBlocked()) {
         const frame = lay._wins.get(id);
@@ -393,6 +400,11 @@ export function initInput(
   const isTextPass = (ev: KeyboardEvent) =>
     D.activeElement === imeEl && !ev.ctrlKey && !ev.altKey && !ev.metaKey &&
     (ev.key === 'Dead' || (typeof ev.key === 'string' && /[^\x00-\x7f]/.test(ev.key)));
+  const emitKey = (id: number, code: number, down: boolean, ev: KeyboardEvent) => {
+    const ms = (k: string) => !!ev.getModifierState?.(k);
+    const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
+    sendKey(id, code, down, m.mods | vMod, m.locked, ets(ev));
+  };
   const onKey = (ev: KeyboardEvent) => {
     const c = ev.code, down = ev.type[3] === 'd';
     if (down && isModalOpen() && ev.key === 'Escape') { pd(ev); closeModal(); return; }
@@ -404,11 +416,8 @@ export function initInput(
       }
       const id = fId(), code = codeToEvdev(c);
       if (!code || id == null) return;
-      pd(ev);
-      downSet.add(code);
-      const ms = (k: string) => !!ev.getModifierState?.(k);
-      const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
-      sendKey(id, code, true, m.mods | vMod, m.locked, ets(ev));
+      pd(ev); downSet.add(code);
+      emitKey(id, code, true, ev);
       return;
     }
     if (navSwallowed.delete(c)) { pd(ev); return; }
@@ -416,18 +425,25 @@ export function initInput(
     if (!code || id == null || !downSet.has(code)) return;
     if (!isImeKey(ev)) pd(ev);
     downSet.delete(code);
-    const ms = (k: string) => !!ev.getModifierState?.(k);
-    const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
-    sendKey(id, code, false, m.mods | vMod, m.locked, ets(ev));
+    emitKey(id, code, false, ev);
     if (!/Shift|Control|Alt|Meta|OS/.test(c)) syncMods(true);
   };
-  on(W, 'keydown', onKey); on(W, 'keyup', onKey); on(W, 'blur', () => { clearDropState(); releaseAllKeys(); }); on(W, 'focus', () => focusIme());
-  on(W, 'paste', (e: ClipboardEvent) => { if (!isBlocked()) handlePaste(e, false); });
+  on(W, 'keydown', onKey); on(W, 'keyup', onKey); on(W, 'blur', () => { setDropCol(null); releaseAllKeys(); }); on(W, 'focus', () => focusIme());
+  on(W, 'paste', (e: ClipboardEvent) => {
+    if (modalKind === 1) handlePaste(e, true);
+    else if (!isBlocked()) handlePaste(e, false);
+  });
 
+  const dropTarget = (t: EventTarget | null): [HTMLElement, HTMLCanvasElement, number] | null => {
+    const el = t as HTMLElement | null;
+    const col = (el?.closest?.('.c') ?? (isCv(el) ? el.parentElement : el)) as HTMLElement | null;
+    const id: number = (col as any)?._id || 0, cv = col?.firstChild;
+    return id && isCv(cv) ? [col!, cv, id] : null;
+  };
   const onDragMove = (e: DragEvent) => {
-    const files = hasDragFiles(e), id = cvId(e);
-    if (id && files && hasFileDrop() && !lockedWinId && !isBlocked()) {
-      pd(e); setEff(e, 'copy'); setDropCol((e.target as HTMLElement).parentElement);
+    const files = hasDragFiles(e), hit = dropTarget(e.target);
+    if (hit && files && hasFeat('file-drop') && !lockedWinId && !isBlocked()) {
+      pd(e); setEff(e, 'copy'); setDropCol(hit[0]);
     } else {
       setDropCol(null);
       if (files) pd(e), setEff(e, 'none');
@@ -436,28 +452,29 @@ export function initInput(
   on(wsEl, 'dragenter', onDragMove);
   on(wsEl, 'dragover', onDragMove);
   on(wsEl, 'dragleave', (e: DragEvent) => {
-    const col = cvId(e) ? (e.target as HTMLElement).parentElement : e.target, rel = e.relatedTarget as Node | null;
-    if (dropCol && col === dropCol && (!rel || !(dropCol.contains?.(rel) ?? (rel === dropCol || (rel as any).parentElement === dropCol)))) setDropCol(null);
+    const col = dropTarget(e.target)?.[0] ?? e.target, rel = e.relatedTarget as Node | null;
+    if (dropCol && col === dropCol && (!rel || !dropCol.contains?.(rel))) setDropCol(null);
   });
   on(wsEl, 'drop', (e: DragEvent) => {
     setDropCol(null);
-    const id = cvId(e);
-    if (!hasDragFiles(e)) { if (id) pd(e); return; }
+    const hit = dropTarget(e.target);
+    if (!hasDragFiles(e)) { if (hit) pd(e); return; }
     pd(e);
-    if (!id || isBlocked() || lockedWinId || !hasFileDrop()) return;
-    const pt = loc(e, id), { files, skippedDir } = extractDropFiles(e.dataTransfer);
+    if (!hit || isBlocked() || lockedWinId || !hasFeat('file-drop')) return;
+    const pt = loc(e, hit[2], hit[1]), [files, skippedDir] = extractDropFiles(e.dataTransfer);
     if (!files.length) { if (skippedDir) err('Folders not supported'); focusIme(); return; }
-    void uploadDropFiles(id, pt.x, pt.y, files, true);
+    void uploadDropFiles(hit[2], pt.x, pt.y, files, true, skippedDir);
   });
   const onWinDrag = (e: DragEvent) => {
     if (e.defaultPrevented) return;
+    setDropCol(null);
     const t = e.target as HTMLInputElement | null;
     if (t?.tagName === 'INPUT' && t.type === 'file') return;
     if (hasDragFiles(e) || (t?.tagName !== 'INPUT' && t?.tagName !== 'TEXTAREA')) {
       pd(e); if (e.type === 'dragover') setEff(e, 'none');
     }
   };
-  on(W, 'dragover', onWinDrag); on(W, 'drop', onWinDrag); on(W, 'dragend', clearDropState);
+  on(W, 'dragover', onWinDrag); on(W, 'drop', onWinDrag); on(W, 'dragend', () => setDropCol(null));
 
   sp('start update end').forEach((k) => on(ime, 'composition' + k, (ev: CompositionEvent) => {
     if (copying || isBlocked()) return;
@@ -493,115 +510,127 @@ export function releaseAllKeys(targetWinId?: number | null): void {
 }
 
 const hasDragFiles = (e: DragEvent): boolean =>
-  !!e.dataTransfer && (!!e.dataTransfer.files?.length || [...(e.dataTransfer.types || [])].includes('Files'));
+  !!e.dataTransfer && (!!e.dataTransfer.files?.length || arr(e.dataTransfer.types).includes('Files'));
 
-const extractDropFiles = (dt: DataTransfer | null | undefined): { files: File[]; skippedDir: boolean } => {
-  let skippedDir = false;
-  const items = [...(dt?.items || [])].filter((it) => it.kind === 'file');
+const isDirItem = (it: DataTransferItem) => { try { return !!(it as any).webkitGetAsEntry?.()?.isDirectory; } catch { return false; } };
+const extractDropFiles = (dt: DataTransfer | null | undefined): [File[], boolean] => {
+  let dir = false;
+  const items = arr(dt?.items).filter((it) => it.kind === 'file');
   const raw = items.some((it) => typeof it.getAsFile === 'function')
-    ? items.map((it) => ((it as any).webkitGetAsEntry?.()?.isDirectory ? (skippedDir = true, null) : it.getAsFile?.()))
-    : [...(dt?.files || [])];
-  return { files: raw.filter(isFileOk), skippedDir };
+    ? items.map((it) => (isDirItem(it) ? (dir = true, null) : it.getAsFile?.()))
+    : arr(dt?.files);
+  return [raw.filter(isFileOk), dir];
 };
 
 const findPasteImage = (dt: DataTransfer | null | undefined): File | null => {
   if (!dt) return null;
-  const items = [...(dt.items || [])].filter((it) => (!it.kind || it.kind === 'file') && isImgMime(it.type));
+  const items = arr(dt.items).filter((it) => (!it.kind || it.kind === 'file') && isImgMime(it.type));
   const best = pickImageMime(items.map((it) => it.type.toLowerCase()));
   const hit = best && items.find((it) => it.type.toLowerCase() === best)?.getAsFile?.();
-  return hit || [...(dt.files || [])].find((f) => isImgMime(f?.type)) || null;
+  return hit || arr(dt.files).find((f) => isImgMime(f?.type)) || null;
 };
 
 const handlePaste = (e: ClipboardEvent, modal: boolean) => {
-  const img = hasImgClip() ? findPasteImage(e.clipboardData) : null;
+  const img = hasFeat(CIP) ? findPasteImage(e.clipboardData) : null;
   if (img) { pd(e); if (modal) closeModal(); void uploadClipImage(img); return; }
   const t = e.clipboardData?.getData('text');
   if (modal) { if (t) pd(e), sendClip(t), closeModal(); }
   else { if (e.target === imeEl) pd(e); sendClip(t); }
 };
 
-const postBin = async (url: string, headers: Record<string, string>, body: BodyInit, failLbl: string) => {
-  const res = await fetch(url, { method: 'POST', headers, body });
+const postBin = async (url: string, headers: Record<string, string>, body: BodyInit, failLbl: string, signal?: AbortSignal) => {
+  const res = await fetch(url, { method: 'POST', headers, body, signal });
   let j: any = null;
   try { j = await res.json(); } catch {}
   if (!res.ok || j?.ok === false) throw j?.msg || j?.error || `${failLbl} (${res.status})`;
   return j;
 };
 
-export async function uploadDropFiles(winId: number, x: number, y: number, files: readonly File[], doFocus = false): Promise<boolean> {
-  if (dropBusy) { _note('Upload in progress…', '', 2000); focusIme(); return false; }
-  const bad = validateDropFiles(files);
-  if (bad) { err(bad); focusIme(); return false; }
-  if (!files.length || !_conn() || !_tok()) return false;
+export async function uploadDropFiles(
+  winId: number, x: number, y: number, files: readonly File[], doFocus = false, skippedDir = false,
+): Promise<boolean> {
+  const bad = dropBusy ? 'Upload in progress…' : validateDropFiles(files);
+  if (bad) return err(bad), focusIme(), false;
+  const tok = tokOf();
+  if (!files.length || !tok) return false;
   if (doFocus) _foc(winId);
   const n = files.length, bid = n > 1 ? randomHex16() : '';
+  const ac = dropAc = new AbortController(), dead = () => ac.signal.aborted;
+  const gone = () => dead() || (tokOf() !== tok ? (note('', '', 0), true) : false);
   dropBusy = true;
   let last: any = null;
   try {
     for (let i = 0; i < n; i++) {
-      const tok = _tok();
-      if (!_conn() || !tok) throw 'Disconnected';
+      if (gone()) return false;
+      if (!_lay._wins.has(winId)) throw 'Window closed';
       const f = files[i];
-      _note(n > 1 ? `Uploading ${i + 1}/${n}…` : `Uploading ${f.name}…`, '', 0);
-      last = await postBin('/drop', buildDropHeaders(tok, winId, x, y, f.name, f.type || '', i, n, bid), f, 'Drop failed');
+      note(n > 1 ? `Uploading ${i + 1}/${n}…` : `Uploading ${f.name}…`, '', 0);
+      last = await postBin('/drop', buildDropHeaders(tok, winId, x, y, f.name, f.type || '', i, n, bid), f, 'Drop failed', ac.signal);
     }
-    last?.accepted === false
-      ? _note(last.path ? `Staged at ${last.path}` : `Staged ${n} file(s)`, '', 4500)
-      : ok(`Dropped ${n} file(s)`);
+    if (gone()) return false;
+    if (!last?.delivered) throw 'Drop incomplete';
+    const suf = skippedDir ? ' (skipped folder)' : '', dir = last.guestDir || last.path;
+    last.accepted === false
+      ? note('Staged at ' + (dir || '/run/user/0/dnd') + suf, '', 4500)
+      : ok(`Dropped ${n} file(s)${suf}`);
     return true;
-  } catch (e) {
-    err(typeof e === 'string' ? e : 'Drop failed');
-    return false;
+  } catch (e: any) {
+    if (dead() || e?.name === 'AbortError') return false;
+    return err(e, 'Drop failed'), false;
   } finally {
-    dropBusy = false; focusIme();
+    if (dropAc === ac) dropAc = null, dropBusy = false;
+    focusIme();
   }
 }
 
 export async function uploadClipImage(blob: Blob): Promise<boolean> {
-  const tok = _tok();
-  if (!_conn() || !tok) return err('Not connected'), false;
-  if (!_feat('image-clipboard')) return err('No image clipboard'), false;
-  if (!blob || blob.size <= 0) return err('Empty image'), false;
-  if (blob.size > MAX_CLIP_IMAGE_BYTES) return err(`Image exceeds ${formatBytes(MAX_CLIP_IMAGE_BYTES)}`), false;
+  const tok = tokOf();
+  const bad = !tok ? 'Not connected'
+    : !_h?.hasFeature(CIP) ? 'No image clipboard'
+    : !blob?.size ? 'Empty image'
+    : blob.size > MAX_CLIP_IMAGE_BYTES ? `Image exceeds ${formatBytes(MAX_CLIP_IMAGE_BYTES)}`
+    : '';
+  if (bad) return err(bad), false;
   try {
     await postBin('/clip/image', authHdr(tok, { 'Content-Type': blob.type || 'application/octet-stream' }), blob, 'Paste failed');
+    setClipImg(null);
     return ok(`Pasted image (${formatBytes(blob.size)})`), true;
   } catch (e) {
-    return err(typeof e === 'string' ? e : 'Paste failed'), false;
+    return err(e, 'Paste failed'), false;
   }
 }
 
-const getNav = () => (W as any).navigator ?? nav;
 export const setKeyboardLock = (a: boolean): void => {
   if (!W.isSecureContext) return;
-  try { getNav().keyboard?.[a ? 'lock' : 'unlock']?.()?.catch?.(noop); } catch {}
+  try { ((W as any).navigator || nav).keyboard?.[a ? 'lock' : 'unlock']?.()?.catch?.(noop); } catch {}
 };
-const clp = () => (W.isSecureContext ? getNav().clipboard : null);
+const clp = () => (W.isSecureContext ? ((W as any).navigator || nav).clipboard : null);
 const wt = (s: string) => { try { return clp()?.writeText?.(s); } catch { return; } };
-const setClipImg = (img: RemoteClipImg | null) => { clipKind = img ? 'image' : 'text'; _onClip(lastClipImg = img); };
+const setClipImg = (img: RemoteClipImg | null) => { _h?.onClipState?.(lastClipImg = img); };
 export const onRemoteClipboard = (m: ClipboardMsg): void => { setClipImg(null); wt(lastClip = m.text)?.catch?.(noop); };
 export const onRemoteClipboardImg = (m: ClipboardImgMsg): void => setClipImg({ seq: m.seq, mime: m.mime, size: m.size });
 export const clearRemoteClipboardImg = (): void => setClipImg(null);
 
-const showModal = (title: string, build: (pnl: HTMLElement, acts: HTMLElement) => HTMLElement | void) => {
-  if (!_modalEl) return;
-  closeModal(false); blurIme(); exitPointerLock(); releaseAllKeys();
-  const pnl = mk('div'), top = mk('div'), hd = mk('b'), acts = mk('div');
-  pnl.className = 'pnl'; top.className = acts.className = 'row';
-  tx(hd, title); top.append(hd); btn(top, '×', () => closeModal());
+export const pauseInput = (): void => { blurIme(); exitPointerLock(); releaseAllKeys(); };
+const showModal = (kind: number, title: string, build: (pnl: HTMLElement, acts: HTMLElement) => HTMLElement | void) => {
+  const m = modEl();
+  if (!m) return;
+  closeModal(false); pauseInput();
+  modalKind = kind;
+  const pnl = mk('div', 'pnl'), top = mk('div', 'row'), acts = mk('div', 'row');
+  top.append(mk('b', '', title)); btn(top, '×', () => closeModal());
   pnl.append(top);
   const focEl = build(pnl, acts);
   pnl.append(acts);
-  tx(_modalEl, ''); _modalEl.append(pnl); _modalEl.hidden = false;
-  _onModal(true);
+  tx(m, ''); m.append(pnl); m.hidden = false;
+  _h?.onModalChange?.(true);
   try { focEl?.focus?.(); } catch {}
 };
 
-export const openPasteModal = (): void => showModal('Paste', (pnl, acts) => {
-  const imgOk = hasImgClip(), ta = mk('textarea');
-  ta.className = 'inp'; ta.rows = 3;
+export const openPasteModal = (): void => showModal(1, 'Paste', (pnl, acts) => {
+  const imgOk = hasFeat(CIP), ta = mk('textarea', 'inp');
+  ta.rows = 3;
   ta.placeholder = 'Press Ctrl+V to paste text' + (imgOk ? ' or image' : '');
-  on(ta, 'paste', (e: ClipboardEvent) => { e.stopPropagation?.(); handlePaste(e, true); });
   pnl.append(ta);
   if (imgOk) {
     const fi = mk('input'); fi.type = 'file'; fi.accept = 'image/*'; fi.hidden = true;
@@ -616,68 +645,78 @@ export const openPasteModal = (): void => showModal('Paste', (pnl, acts) => {
 export const pasteClipboard = async (): Promise<void> => {
   const c = clp();
   if (c) {
-    if (hasImgClip() && typeof c.read === 'function') {
-      let img: Blob | null = null;
+    let readOk = false, img: Blob | null = null, txt = '';
+    if (hasFeat(CIP) && c.read) {
       try {
         for (const it of await c.read()) {
-          const mime = pickImageMime(it.types || []);
-          if (mime) { img = await it.getType(mime); break; }
+          const m = pickImageMime(it.types || []), tp = 'text/plain';
+          if (m) { img = await it.getType(m); break; }
+          if (!txt && it.types?.includes(tp)) txt = await (await it.getType(tp)).text();
         }
+        readOk = true;
       } catch {}
-      if (img) { await uploadClipImage(img); focusIme(); return; }
     }
-    try {
-      const t = await c.readText?.();
-      if (t) { sendClip(t); focusIme(); return; }
-    } catch {}
+    if (img) { await uploadClipImage(img); focusIme(); return; }
+    if (!txt && !readOk) try { txt = (await c.readText?.()) || ''; } catch {}
+    if (txt) { sendClip(txt); focusIme(); return; }
   }
-  _modalEl ? openPasteModal() : (sendClip(prompt('Paste')), focusIme());
+  modEl() ? openPasteModal() : (sendClip(prompt('Paste')), focusIme());
 };
 
-async function blobToPng(blob: Blob, fallbackMime: string): Promise<Blob> {
-  if (/^image\/png\b/i.test(blob.type || fallbackMime || PNG)) {
-    return blob.type.toLowerCase() === PNG ? blob : new Blob([blob], { type: PNG });
-  }
+async function blobToPng(blob: Blob, fb: string): Promise<Blob> {
+  if (/^image\/png\b/i.test(blob.type || fb || PNG)) return blob.type.toLowerCase() === PNG ? blob : new Blob([blob], { type: PNG });
   const bmp = await createImageBitmap(blob);
   try {
     const cv = mk('canvas'); cv.width = bmp.width; cv.height = bmp.height;
     cv.getContext('2d')!.drawImage(bmp, 0, 0);
-    const png = await new Promise<Blob | null>((res) => cv.toBlob(res, PNG));
-    if (!png) throw 0;
-    return png;
+    return await new Promise<Blob>((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(0)), PNG));
   } finally { bmp.close?.(); }
 }
 
-export const openImgModal = (blob: Blob, mime: string): void => showModal(`Clipboard Image (${formatBytes(blob.size)})`, (pnl, acts) => {
-  const url = activeObjUrl = URL.createObjectURL(blob), im = mk('img'), hint = mk('p');
-  im.className = 'prv'; im.src = url; im.alt = 'Clipboard image';
-  hint.className = 'msg'; tx(hint, 'Right-click image to copy');
-  pnl.append(im, hint);
-  btn(acts, 'Download', () => { const a = mk('a'); a.href = url; a.download = 'clipboard.' + mimeToExt(mime); a.click(); });
+export const openImgModal = (blob: Blob, mime: string): void => showModal(2, `${CI_LBL} (${formatBytes(blob.size)})`, (pnl, acts) => {
+  const url = activeObjUrl = URL.createObjectURL(blob), im = mk('img', 'prv');
+  im.src = url; im.alt = CI_LBL;
+  pnl.append(im, mk('p', 'msg', 'Right-click image to copy'));
+  btn(acts, 'Download', () => {
+    const a = mk('a'); a.href = url; a.download = 'clipboard.' + mimeToExt(mime);
+    D.body?.append?.(a); a.click(); a.remove?.();
+  });
   return btn(acts, 'Close', () => closeModal());
 });
 
 async function copyClipImage(): Promise<void> {
-  const img = lastClipImg, tok = _tok();
+  const img = lastClipImg, tok = tokOf();
   if (!img || !tok) return focusIme();
-  let raw: Blob;
-  try {
-    const res = await fetch('/clip/image?seq=' + encodeURIComponent('' + img.seq), { headers: authHdr(tok) });
-    if (!res.ok) throw res.status === 404 ? 'Image expired' : `Copy failed (${res.status})`;
-    raw = await res.blob();
+  const stale = () => !tokOf() || lastClipImg !== img;
+  const fetchP: Promise<[Blob, string]> = fetch('/clip/image?seq=' + img.seq, { headers: authHdr(tok) }).then(async (res) => {
+    if (!res.ok) {
+      const nf = res.status === 404;
+      if (nf && lastClipImg === img) setClipImg(null);
+      throw nf ? 'Image expired' : `Copy failed (${res.status})`;
+    }
+    const raw = await res.blob();
     if (!raw?.size) throw 'Empty image';
-  } catch (e) {
-    err(typeof e === 'string' ? e : 'Copy failed');
-    return focusIme();
-  }
-  const mime = raw.type || img.mime || PNG, c = clp(), CI = (globalThis as any).ClipboardItem;
+    return [raw, raw.type || img.mime || PNG];
+  });
+  const c = clp(), CI = (globalThis as any).ClipboardItem;
+  let writeP: Promise<void> | null = null;
   if (c?.write && typeof CI === 'function') {
     try {
-      await c.write([new CI({ [PNG]: await blobToPng(raw, mime) })]);
-      return ok('Copied image'), focusIme();
-    } catch {}
+      const pngP = fetchP.then(([raw, mime]) => blobToPng(raw, mime));
+      pngP.catch(noop);
+      writeP = c.write([new CI({ [PNG]: pngP })]);
+      writeP?.catch?.(noop);
+    } catch { writeP = null; }
   }
-  openImgModal(raw, mime);
+  let got: [Blob, string];
+  try { got = await fetchP; }
+  catch (e) { err(e, 'Copy failed'); return focusIme(); }
+  if (stale()) return;
+  if (writeP) {
+    try { await writeP; return ok('Copied image'), focusIme(); } catch {}
+    if (stale()) return;
+  }
+  openImgModal(got[0], got[1]);
 }
 
 const fbCopy = () => {
@@ -698,7 +737,7 @@ const fbCopy = () => {
   else focusIme();
 };
 export const copyClipboard = (): Promise<void> | void => {
-  if (clipKind === 'image' && lastClipImg) return copyClipImage();
+  if (lastClipImg) return copyClipImage();
   if (!lastClip) { focusIme(); return; }
   const p = wt(lastClip);
   if (p?.then) p.then(() => focusIme(), fbCopy);

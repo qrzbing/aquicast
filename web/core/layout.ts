@@ -124,22 +124,13 @@ export function commitLayout(s: LayoutState, msg: LayoutMsg, vp: Viewport): numb
   const present = new Set<number>(), added: number[] = [];
   for (const t of ts) {
     present.add(t.winId);
-    const f = W.get(t.winId);
-    if (f) {
-      f.streamId = t.streamId;
-      f.lw = t.lw; f.lh = t.lh; f.scale = t.scale;
-      f.title = t.title; f.appId = t.appId; f.parentWinId = t.parentWinId;
-      f.focused = t.focused; f.imeActive = t.imeActive; f.ptrLocked = !!t.ptrLocked;
-    } else {
-      W.set(t.winId, {
-        winId: t.winId, streamId: t.streamId,
-        lw: t.lw, lh: t.lh, scale: t.scale,
-        title: t.title, appId: t.appId, parentWinId: t.parentWinId,
-        focused: t.focused, imeActive: t.imeActive, ptrLocked: !!t.ptrLocked,
-      });
-      s._order.push(t.winId);
-      added.push(t.winId);
-    }
+    const f = W.get(t.winId), d: WindowFrame = {
+      winId: t.winId, streamId: t.streamId, lw: t.lw, lh: t.lh, scale: t.scale,
+      title: t.title, appId: t.appId, parentWinId: t.parentWinId,
+      focused: t.focused, imeActive: t.imeActive, ptrLocked: !!t.ptrLocked,
+    };
+    if (f) Object.assign(f, d);
+    else W.set(t.winId, d), s._order.push(t.winId), added.push(t.winId);
   }
 
   let shiftLeft = 0;

@@ -20,17 +20,15 @@ import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platfo
 import {
   blurIme, btn, clearDropState, clearPointerLockState, clearRemoteClipboardImg, closeModal, copyClipboard, D,
   exitPointerLock, focusIme, getLockedWinId, initInput, initTransfer, isModalOpen, isPointerLockDenied,
-  isTouchInput, mk, nav, noop, on, onRemoteClipboard, onRemoteClipboardImg, pasteClipboard, pd, releaseAllKeys,
-  requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
+  isTouchInput, mk, nav, noop, on, onRemoteClipboard, onRemoteClipboardImg, pasteClipboard, pauseInput, pd,
+  releaseAllKeys, requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
 } from './platform/dom_input.ts';
 import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
 const L = location, now = Date.now, fs = () => D.fullscreenElement;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => D.getElementById(id) as T;
-const st = $('s'), ss = $('t'), tabsEl = $('tabs'), actEl = $('act');
-const wsEl = $('w'), trEl = $('tr'), plEl = $('pl'), ntEl = $('nt'), emEl = $('em'), mb = $('m');
-const imeEl = $<HTMLTextAreaElement>('i'), drEl = $('dr'), mdEl = $('md');
-const au = $('a'), fm = $<HTMLFormElement>('f'), at = $<HTMLInputElement>('k'), ae = $('e');
+const [st, ss, tabsEl, actEl, wsEl, trEl, plEl, ntEl, emEl, mb, imeEl, drEl, mdEl, au, fm, at, ae] =
+  's t tabs act w tr pl nt em m i dr md a f k e'.split(' ').map($) as any;
 
 const sess = createSession(), lay = createLayoutState();
 const colsMap = new Map<number, HTMLDivElement>();
@@ -87,35 +85,24 @@ const reqApps = () => {
 };
 
 const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
-  const pnl = mk('div'); pnl.className = 'pnl';
-  const row = mk('div'); row.className = 'row';
-  const title = mk('b'); tx(title, isDrawer ? 'Launch App' : 'Aquicast');
+  const pnl = mk('div', 'pnl'), row = mk('div', 'row');
+  row.append(mk('b', '', isDrawer ? 'Launch App' : 'Aquicast'));
   const bRef = btn(row, 'Refresh', () => { launchMsg = ''; launchOk = null; reqApps(); });
-  row.prepend(title);
   if (isDrawer) btn(row, '×', () => closeDrawer());
-  const inp = mk('input'); inp.className = 'inp'; inp.type = 'search'; inp.placeholder = 'Filter apps…';
-  const msgEl = mk('p'); msgEl.className = 'msg';
-  const listEl = mk('div'); listEl.className = 'list';
-  const stEl = mk('div'); stEl.className = 'st';
+  const inp = mk('input', 'inp'); inp.type = 'search'; inp.placeholder = 'Filter apps…';
+  const msgEl = mk('p', 'msg'), listEl = mk('div', 'list'), stEl = mk('div', 'st');
   pnl.append(row, inp, msgEl, listEl, stEl);
   root.append(pnl);
 
   const renderList = () => {
-    const q = inp.value.trim().toLowerCase();
-    const apps = (appList?.apps ?? []).filter((a) =>
-      !q || a.name.toLowerCase().includes(q) || a.instName.toLowerCase().includes(q) || a.appKey.toLowerCase().includes(q),
-    );
+    const lo = (s: string) => s.toLowerCase(), q = lo(inp.value.trim());
+    const apps = (appList?.apps ?? []).filter((a) => !q || lo(a.name).includes(q) || lo(a.instName).includes(q) || lo(a.appKey).includes(q));
     tx(listEl, '');
-    if (!apps.length && q) {
-      const p = mk('p'); p.className = 'msg'; tx(p, 'No matching apps.'); listEl.append(p);
-      return;
-    }
+    if (!apps.length && q) { listEl.append(mk('p', 'msg', 'No matching apps.')); return; }
     for (const a of apps) {
-      const k = a.instId + '\0' + a.appKey;
-      const b = mk('button'); b.className = 'app'; b.disabled = launching.has(k);
-      const n = mk('span'); tx(n, a.name || a.appKey);
-      const tg = mk('span'); tg.className = 'tag'; tx(tg, a.instName || a.instId);
-      b.append(n, tg);
+      const k = a.instId + '\0' + a.appKey, b = mk('button', 'app');
+      b.disabled = launching.has(k);
+      b.append(mk('span', '', a.name || a.appKey), mk('span', 'tag', a.instName || a.instId));
       b.onclick = () => {
         if (launching.has(k)) return;
         launching.set(k, setTimeout(() => { launching.delete(k); syncLaunchers(); }, 4000));
@@ -129,32 +116,21 @@ const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
   on(inp, 'input', renderList);
 
   const update = () => {
-    const ok = isOk(), feat = hasLauncher();
-    const enabled = ok && feat && appList?.enabled === true;
-    const hasApps = enabled && (appList?.apps.length ?? 0) > 0;
+    const ok = isOk(), feat = hasLauncher(), pre = isDrawer ? '' : 'Connected (0 windows) — ';
+    const hasApps = ok && feat && appList?.enabled === true && (appList.apps.length > 0);
     bRef.hidden = !(ok && feat);
-    inp.hidden = !hasApps;
-    listEl.hidden = !hasApps;
+    inp.hidden = listEl.hidden = !hasApps;
     msgEl.hidden = hasApps;
 
-    if (!ok) {
-      tx(msgEl, 'Not connected.');
-    } else if (!feat || (appList && !appList.enabled)) {
-      tx(msgEl, isDrawer
-        ? 'LAN Remote Launch is disabled — enable it in Oronix Settings → Aquicast.'
-        : 'Connected (0 windows) — Open a Linux app on Oronix, or enable LAN Remote Launch in Oronix Settings → Aquicast.');
-    } else if (!appList) {
-      tx(msgEl, appReq ? 'Loading apps…' : 'Connected (0 windows) — Loading apps…');
-    } else if (!appList.apps.length) {
-      tx(msgEl, isDrawer
-        ? 'No launchable apps found — start a Linux instance or open an app on Oronix.'
-        : 'Connected (0 windows) — Start a Linux instance or open an app on Oronix.');
-    } else {
-      renderList();
-    }
+    if (!ok) tx(msgEl, 'Not connected.');
+    else if (!feat || (appList && !appList.enabled)) {
+      tx(msgEl, (isDrawer ? 'LAN Remote Launch is disabled — enable it' : pre + 'Open a Linux app on Oronix, or enable LAN Remote Launch') + ' in Oronix Settings → Aquicast.');
+    } else if (!appList) tx(msgEl, (appReq ? '' : pre) + 'Loading apps…');
+    else if (!appList.apps.length) {
+      tx(msgEl, (isDrawer ? 'No launchable apps found — s' : pre + 'S') + 'tart a Linux instance or open an app on Oronix.');
+    } else renderList();
 
-    const detail = launchMsg || (appList && !appList.enabled && appList.reason ? appList.reason : '');
-    tx(stEl, detail);
+    tx(stEl, launchMsg || (appList && !appList.enabled && appList.reason ? appList.reason : ''));
     tog(stEl, 'ok', launchOk === true);
     tog(stEl, 'er', launchOk === false);
   };
@@ -166,18 +142,19 @@ const emPanel = createLauncherPanel(emEl, false);
 const drPanel = createLauncherPanel(drEl, true);
 const syncLaunchers = () => { if (!emEl.hidden) emPanel._upd(); if (!drEl.hidden) drPanel._upd(); };
 
+const winCv = (id: number | null) => (id != null ? colsMap.get(id)?.firstChild as HTMLCanvasElement | null : null);
+const visKey = (v = vp()) => getVisibleWinIds(lay, v).join(',');
 const syncLockUi = () => {
   syncPointerLock(lay);
   const fid = getFocusedWinId(lay), ff = fid != null ? lay._wins.get(fid) : undefined;
-  const cv = fid != null ? (colsMap.get(fid)?.firstChild as HTMLCanvasElement | null) : null;
-  const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0 && typeof cv?.requestPointerLock === 'function';
+  const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0 && typeof winCv(fid)?.requestPointerLock === 'function';
   const isLocked = fid != null && getLockedWinId() === fid;
   bLock.hidden = !want;
   if (want) {
     tx(bLock, isLocked ? 'Locked' : 'Lock');
     tog(bLock, 'on', isLocked);
     tog(bLock, 'warn', !isLocked);
-    bLock.title = isLocked ? 'Mouse locked (Esc to release)' : 'Click to lock mouse (Esc to release)';
+    bLock.title = (isLocked ? 'Mouse locked' : 'Click to lock mouse') + ' (Esc to release)';
   }
   plEl.hidden = !(want && !isLocked && !isPointerLockDenied(fid!) && !isInputBlocked());
 };
@@ -192,22 +169,18 @@ const notify = (msg: string, kind: '' | 'ok' | 'er' = '', ms = 2500) => {
   if (ms > 0) ntTm = setTimeout(() => { ntEl.hidden = true; }, ms);
 };
 
-const closeDrawer = () => {
-  drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); focusIme();
-};
+const hideDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); };
+const closeDrawer = () => { hideDrawer(); syncLockUi(); focusIme(); };
 const openDrawer = () => {
   closeModal(false);
   drEl.hidden = false; tog(bApp, 'on', true);
-  blurIme(); exitPointerLock(); releaseAllKeys();
-  syncLockUi();
+  pauseInput(); syncLockUi();
   if (isOk() && hasLauncher()) reqApps();
   drPanel._upd(); drPanel._foc();
 };
 const showAuth = (err?: unknown) => {
   tx(ae, typeof err === 'string' ? err : ''); au.hidden = false;
-  closeModal(false);
-  blurIme(); exitPointerLock(); closeDrawer(); releaseAllKeys();
-  syncLockUi(); at.focus();
+  closeModal(false); hideDrawer(); pauseInput(); syncLockUi(); at.focus();
 };
 
 const syncView = () => {
@@ -226,7 +199,7 @@ const syncView = () => {
   for (const f of getOrderedWindows(lay)) {
     let p = tabMap.get(f.winId);
     if (!p) {
-      p = mk('div'); p.className = 'tab'; (p as any)._id = f.winId;
+      p = mk('div', 'tab'); (p as any)._id = f.winId;
       p.innerHTML = '<span></span><a title="Close">×</a>';
       tabsEl.append(p); tabMap.set(f.winId, p);
     }
@@ -245,12 +218,12 @@ const syncView = () => {
 
 const focWin = (winId: number) => {
   if (!lay._wins.has(winId)) return;
-  const v = vp(), prevVis = getVisibleWinIds(lay, v).join(','), prevFid = getFocusedWinId(lay);
+  const v = vp(), prevVis = visKey(v), prevFid = getFocusedWinId(lay);
   if (prevFid != null && prevFid !== winId) { blurIme(prevFid); releaseAllKeys(prevFid); }
   focusWindow(lay, winId, v);
   syncView();
   wc(winId, 'focus', { focused: true });
-  if (getVisibleWinIds(lay, v).join(',') !== prevVis) schedVp(50);
+  if (visKey(v) !== prevVis) schedVp(50);
   focusIme();
 };
 
@@ -311,6 +284,7 @@ const onFrame = (sid: number, f: FrameSource, ptsUs: number) => {
 const onKey = (sid: number, r: string) => send(sessionRequestKeyframe(sess, sid, r, now()));
 const onQ = (id: number, q: number) => sessionReportQueue(sess, id, q, now());
 
+const clrApps = () => { appList = null; appReq = launchPend = false; launchMsg = ''; launchOk = null; };
 const resetUi = () => {
   exitPointerLock(); clearPointerLockState(); clearDropState(); clearRemoteClipboardImg(); closeModal(false);
 };
@@ -336,21 +310,21 @@ const connect = () => {
       if (!msg) return;
       send(sessionOnControl(sess, msg, t0).reply);
       if (msg.t === 'server_hello' && isOk()) {
-        appList = null; appReq = false; launchMsg = ''; launchOk = null; lastVpKey = '';
+        clrApps(); lastVpKey = '';
         if (hasLauncher() && !lay._wins.size) reqApps();
         syncView();
         if (lay._wins.size) focusIme();
         schedVp(50);
       } else if (msg.t === 'layout') {
-        const v = vp(), prevN = lay._wins.size, prevVis = getVisibleWinIds(lay, v).join(','), prevFid = getFocusedWinId(lay);
+        const v = vp(), prevN = lay._wins.size, prevVis = visKey(v), prevFid = getFocusedWinId(lay);
         const added = commitLayout(lay, msg, v);
         const nextFid = getFocusedWinId(lay);
         if (prevFid != null && prevFid !== nextFid) { blurIme(prevFid); releaseAllKeys(prevFid); }
         dec!.sync(msg.streams);
-        colsMap.forEach((r, id) => { if (!lay._wins.has(id)) r.remove(), colsMap.delete(id); });
+        colsMap.forEach((r, id) => { if (!lay._wins.has(id)) { if (r.classList.contains('drop')) clearDropState(false); r.remove(); colsMap.delete(id); } });
         for (const id of lay._order) {
           if (!colsMap.has(id)) {
-            const r = mk('div'); r.className = 'c'; (r as any)._id = id;
+            const r = mk('div', 'c'); (r as any)._id = id;
             r.append(mk('canvas'));
             trEl.append(r); colsMap.set(id, r);
           }
@@ -364,7 +338,7 @@ const connect = () => {
         if (!lay._wins.size && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         syncView();
         if (lay._wins.size && (!prevN || prevFid !== nextFid)) focusIme();
-        if (getVisibleWinIds(lay, vp()).join(',') !== prevVis || added.length || prevN !== lay._wins.size) schedVp(50);
+        if (visKey() !== prevVis || added.length || prevN !== lay._wins.size) schedVp(50);
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
       } else if (msg.t === 'app_list') {
@@ -375,11 +349,9 @@ const connect = () => {
       } else if (msg.t === 'app_launch_ack') {
         const k = msg.instId + '\0' + msg.appKey;
         clearTimeout(launching.get(k)); launching.delete(k);
-        const app = appList?.apps.find((a) => a.instId === msg.instId && a.appKey === msg.appKey);
+        const nm = appList?.apps.find((a) => a.instId === msg.instId && a.appKey === msg.appKey)?.name || msg.appKey;
         launchOk = msg.ok;
-        launchMsg = msg.ok
-          ? (msg.msg || `Launched ${app?.name || msg.appKey}`)
-          : (msg.msg || `Launch failed: ${app?.name || msg.appKey}`);
+        launchMsg = msg.msg || (msg.ok ? `Launched ${nm}` : `Launch failed: ${nm}`);
         if (!msg.ok) launchPend = false;
         syncLaunchers();
       } else if (msg.t === 'clipboard') {
@@ -400,8 +372,7 @@ const connect = () => {
     const c = ev.code;
     ws = null; clearTimeout(vpTm); vpTm = 0; lastVpKey = '';
     launching.forEach((id) => clearTimeout(id)); launching.clear();
-    appList = null; appReq = false; launchPend = false; launchMsg = ''; launchOk = null;
-    resetUi();
+    clrApps(); resetUi();
     blurIme(); releaseAllKeys(); dec?.closeAll();
     tx(trEl, ''); colsMap.clear(); tx(tabsEl, ''); tabMap.clear();
     resetLayout(lay); emEl.hidden = true; closeDrawer();
@@ -418,11 +389,7 @@ const addB = (lb: string, fn: () => void, tip?: string) => {
 };
 const bLock = addB('Lock', () => {
   if (getLockedWinId() > 0) exitPointerLock();
-  else {
-    const fid = getFocusedWinId(lay);
-    const cv = fid != null ? (colsMap.get(fid)?.firstChild as HTMLCanvasElement | null) : null;
-    if (fid != null && cv) requestWinPointerLock(cv, fid);
-  }
+  else { const fid = getFocusedWinId(lay), cv = winCv(fid); if (fid != null && cv) requestWinPointerLock(cv, fid); }
 });
 bLock.hidden = true;
 const bCols = addB('1|2', () => {
@@ -446,7 +413,7 @@ initTransfer({
   onNotify: notify,
   modalEl: mdEl,
   onModalChange: (open) => {
-    if (open && !drEl.hidden) { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; }
+    if (open && !drEl.hidden) hideDrawer();
     syncLockUi();
   },
   onClipState: (img) => {

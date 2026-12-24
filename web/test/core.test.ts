@@ -1152,8 +1152,9 @@ test('dom_input: Pointer Lock recapture swallow, fallback, rel/buttons/wheel, Es
     cv1.requestPointerLock = (opts?: any) => {
       reqOpts.push(opts);
       if (lockMode === 'fallback_ok' && opts?.unadjustedMovement) {
-        // Simulate browser rejecting unadjustedMovement (and firing pointerlockerror before fallback!)
-        fakeDoc.dispatchEvent({ type: 'pointerlockerror' });
+        // Real Chromium ordering: Promise rejects with NotSupportedError BEFORE the queued
+        // pointerlockerror macrotask fires (after fallback already started!).
+        setTimeout(() => fakeDoc.dispatchEvent({ type: 'pointerlockerror' }), 0);
         return Promise.reject(Object.assign(new Error('not supported'), { name: 'NotSupportedError' }));
       }
       if (lockMode === 'cooldown_sec') {

@@ -28,7 +28,7 @@ let _send: (m: ControlMessage) => void, _lay: LayoutState, _isBlocked: () => boo
 let imeEl: HTMLTextAreaElement, barEl: HTMLElement;
 let vMod = 0, comp = false, cSeq = 0, lastClip = '';
 let lockedWinId = 0, pendingLockWinId = 0, swallowLockPid: number | null = null, swallowLockBtn = -1;
-let lockFallback = false, lastUnlockAt = 0;
+let lockFallback = false, sawFallbackErr = false, noUnadj = false, ignoreErrs = 0, lastUnlockAt = 0;
 
 const fId = () => getFocusedWinId(_lay);
 const syncMods = (z?: boolean) => { if (z) vMod = 0; MODS.forEach((m, i) => tog(barEl.children[i], 'on', !!(vMod & m))); };
@@ -56,18 +56,26 @@ const onLockFail = (winId: number, unsupported = false) => {
 const reqLock = (cv: HTMLCanvasElement, winId: number) => {
   if (!cv?.requestPointerLock) { pendingLockWinId = winId; onLockFail(winId, true); return; }
   pendingLockWinId = winId;
-  const fallback = (err?: any) => {
-    if (lockedWinId === winId) return;
-    if (err?.name === 'SecurityError' || err?.name === 'WrongDocumentError') { onLockFail(winId); return; }
+  const plain = () => {
     lockFallback = false;
+    if (lockedWinId === winId) return;
     pendingLockWinId = winId;
     try {
       const p2: any = cv.requestPointerLock();
       if (p2?.catch) p2.catch(() => onLockFail(winId));
     } catch { onLockFail(winId); }
   };
+  if (noUnadj) { plain(); return; }
+  const fallback = (err?: any) => {
+    if (lockedWinId === winId) return;
+    if (err?.name === 'SecurityError' || err?.name === 'WrongDocumentError') { onLockFail(winId); return; }
+    if (err?.name === 'NotSupportedError') noUnadj = true;
+    if (!sawFallbackErr) ignoreErrs++;
+    plain();
+  };
   try {
     lockFallback = true;
+    sawFallbackErr = false;
     const p: any = (cv as any).requestPointerLock({ unadjustedMovement: true });
     if (p?.catch) p.catch(fallback);
     else lockFallback = false;
@@ -88,10 +96,10 @@ export const exitPointerLock = (): void => {
 };
 
 export const clearPointerLockState = (): void => {
-  lockedWinId = pendingLockWinId = lastUnlockAt = 0;
+  lockedWinId = pendingLockWinId = ignoreErrs = lastUnlockAt = 0;
   swallowLockPid = null;
   swallowLockBtn = -1;
-  lockFallback = false;
+  lockFallback = sawFallbackErr = false;
   lockedBtns.clear();
   lockDenied.clear();
   lockFails.clear();
@@ -133,6 +141,7 @@ export function initInput(
     const nextId = cvElId(D.pointerLockElement);
     pendingLockWinId = 0;
     lockFallback = false;
+    if (nextId > 0) ignoreErrs = 0;
     if (nextId === lockedWinId) { _onLock(); return; }
     const prevId = lockedWinId;
     if (prevId > 0) {
@@ -152,7 +161,8 @@ export function initInput(
   });
 
   on(D, 'pointerlockerror', () => {
-    if (lockFallback) return;
+    if (lockFallback) { sawFallbackErr = true; return; }
+    if (ignoreErrs > 0) { ignoreErrs--; return; }
     onLockFail(pendingLockWinId);
   });
 

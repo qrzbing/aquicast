@@ -62,7 +62,7 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
 | [web/platform/](web/platform/) | 浏览器平台适配层：[decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts)、[decoder_mse.ts](web/platform/decoder_mse.ts)（内置单帧 fMP4 封装器 + `ManagedMediaSource`/`MediaSource` 解码池）、[renderer_webgl2.ts](web/platform/renderer_webgl2.ts) 与 [dom_input.ts](web/platform/dom_input.ts)（Pointer Lock 状态机、键鼠/触控/IME/剪贴板） |
 | [web/main.ts](web/main.ts) 与 [web/template.html](web/template.html) | 单页工作台控制器、顶栏状态遥测、标签条、应用启动抽屉与极简 CSS 外壳 |
 | [web/build.sh](web/build.sh) | 可复现 `esbuild` 打包脚本，强制校验 `48 KiB` 原始 / `20 KiB` gzip 体积上限并生成 [web/dist/index.html](web/dist/index.html) 与 [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/core.test.ts](web/test/core.test.ts) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件，覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池与 Pointer Lock 状态机（21 项测试） |
+| [web/test/](web/test/) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件（[core.test.ts](web/test/core.test.ts)、[ime.test.ts](web/test/ime.test.ts)），覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池、Pointer Lock 与中文 IME 状态机（24 项测试） |
 | [tools/bench_ws.py](tools/bench_ws.py) | 零依赖 Python 3 WebSocket 连通探测与帧率/延迟/空闲 0 FPS 基准压测工具 |
 
 ---
@@ -100,7 +100,7 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
 ### 构建与测试命令
 
 ```bash
-# 1. 运行全部单元测试（21 项：黄金向量、Niri 布局、输入映射、会话、MSE/fMP4 与 Pointer Lock）
+# 1. 运行全部单元测试（24 项：黄金向量、Niri 布局、输入映射、会话、MSE/fMP4、Pointer Lock 与中文 IME）
 cd web
 npm test
 

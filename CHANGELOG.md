@@ -3,6 +3,30 @@
 All notable changes to Aquicast are documented in this file.
 Entries are grouped under both Chinese and English into four categories (omitting empty sections): `新增功能 / Added`, `优化改进 / Improved`, `Bug 修复 / Fixed`, and `破坏性变更 / Breaking Changes`.
 
+## v1.1.1 (2026-12-24)
+
+### 中文
+
+#### 优化改进
+- **规范与测试扩充**：在 [spec/aquicast-v1.md](spec/aquicast-v1.md) 明确 `ime.cursor` 采用 UTF-8 字节偏移；新增 [web/test/ime.test.ts](web/test/ime.test.ts)，单元测试增至 **24 项**，单文件打包体积保持 **36,770 B 原始 / 16,316 B gzip**（远低于 `48 KiB / 20 KiB` 上限）
+
+#### Bug 修复
+- **Windows Chrome + 微软拼音（及 macOS / Linux）中文 IME 输入全链路修复**：
+  - 修复隐藏 `<textarea id="i">` 在桌面点击画布时被强制 `blur()` 导致 Windows TSF 禁用中文输入法的问题；桌面非触控点击、切窗、退出 Pointer Lock、关闭弹窗或重新鉴权后自动保持 `#i` 聚焦（触控点击仍不自动弹出移动端软键盘），并将 `#i` 改为 `1×1` 透明无事件固定节点、在点击画布前先定位至光标坐标并随窗口缩放重夹紧，让微软拼音候选框紧跟输入位置
+  - 放行 `ev.key === 'Process'` / `ev.keyCode === 229` 及 macOS 聚焦态非 ASCII 中文标点/`Dead` 键进入 `#i`，同时通过 `downSet` 拦截选词上屏后的孤立 `keyup`（`Space`/`Enter`/`1`–`9`/标点），并过滤 `insertFromComposition`/`insertCompositionText`/`insertFromPaste` 防止重复提交，完整支持独立中文标点与 `nihao,` 连打
+  - 修复拼写取消/失焦未清预编辑下划线及 UTF-16 `preedit.length` 偏移错位（改为 `TextEncoder` UTF-8 字节偏移）；新增 `compWinId` 锁与 `if (!comp)` 防护根治拼写中途切窗/`Alt+滚轮`/`layout` 切焦导致的跨窗提交泄露；阻止顶栏 `#b` 与修饰键栏 `#m` 的 `mousedown` 偷焦，并加固 `copy`/`cut`/`paste` 与 `fbCopy()` 剪贴板边界
+
+### English
+
+#### Improved
+- **Spec & test coverage**: clarified in [spec/aquicast-v1.md](spec/aquicast-v1.md) that `ime.cursor` is a UTF-8 byte offset; added [web/test/ime.test.ts](web/test/ime.test.ts) expanding `node --test` coverage to **24 tests** while keeping the bundle at **36,770 B raw / 16,316 B gzip** (well within the `48 KiB / 20 KiB` budget)
+
+#### Fixed
+- **Windows Chrome + Microsoft Pinyin (and macOS / Linux) Chinese IME input**:
+  - Fixed desktop canvas clicks unconditionally blurring `<textarea id="i">` (which caused Windows TSF to disable Chinese IME); desktop non-touch clicks, window switches, Pointer Lock exits, modal closes, and re-auth now preserve `#i` focus while keeping touch taps free of unwanted soft-keyboard popups, and repositioned `#i` (`1×1`, `opacity: 0`, `pointer-events: none`) to clamped click coordinates before focusing (and on viewport resize) so candidate popups follow the cursor
+  - Passed `ev.key === 'Process'` / `ev.keyCode === 229` and focused macOS non-ASCII punctuation / `Dead` keys through to `#i`, suppressed orphan `keyup` events via `downSet`, and filtered `insertFromComposition`/`insertCompositionText`/`insertFromPaste` to avoid duplicate commits while supporting standalone Chinese punctuation and `nihao,` commit-plus-punctuation
+  - Fixed UTF-16 vs UTF-8 `cursor` byte offsets via `TextEncoder`, explicit empty preedit clears on cancel/blur, cross-window `compWinId` isolation across `layout`/`Alt+Wheel`/async `compositionend`, `#b`/`#m` toolbar `mousedown` focus theft, and clipboard `copy`/`cut`/`paste` / `fbCopy()` guards
+
 ## v1.1.0 (2026-12-24)
 
 ### 中文

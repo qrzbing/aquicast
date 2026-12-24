@@ -62,7 +62,7 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
 | [web/platform/](web/platform/) | Browser adapters: [decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts), [decoder_mse.ts](web/platform/decoder_mse.ts) (built-in single-frame fMP4 muxer + `ManagedMediaSource`/`MediaSource` pool), [renderer_webgl2.ts](web/platform/renderer_webgl2.ts), and [dom_input.ts](web/platform/dom_input.ts) (Pointer Lock state machine, mouse/touch/keyboard/IME/clipboard) |
 | [web/main.ts](web/main.ts) & [web/template.html](web/template.html) | Single-page workspace controller, HUD telemetry bar, tab strip, launcher drawer, and minimal CSS shell |
 | [web/build.sh](web/build.sh) | Reproducible `esbuild` bundler enforcing the `48 KiB` raw / `20 KiB` gzip size budgets and emitting [web/dist/index.html](web/dist/index.html) + [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/core.test.ts](web/test/core.test.ts) | Node.js built-in test runner (`node --test`) suite covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, and Pointer Lock state machine (21 tests) |
+| [web/test/](web/test/) | Node.js built-in test runner (`node --test`) suites ([core.test.ts](web/test/core.test.ts), [ime.test.ts](web/test/ime.test.ts)) covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, Pointer Lock, and CJK IME state machine (24 tests) |
 | [tools/bench_ws.py](tools/bench_ws.py) | Zero-dependency Python 3 WebSocket smoke probe & latency/FPS/idle benchmark CLI |
 
 ---
@@ -100,7 +100,7 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
 ### Commands
 
 ```bash
-# 1. Run unit tests (21 tests: golden vectors, layout, input, session, MSE/fMP4, Pointer Lock)
+# 1. Run unit tests (24 tests: golden vectors, layout, input, session, MSE/fMP4, Pointer Lock, CJK IME)
 cd web
 npm test
 

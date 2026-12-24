@@ -21,7 +21,12 @@ export interface LayoutTile {
   parentWinId: number; focused: boolean; imeActive: boolean;
 }
 export interface PongStats { submitted: number; encoded: number; dropped: number; encLatUs: number; }
-export interface ClientHelloMsg { t: 'client_hello'; v: number; auth: string; profiles: string[]; maxStreams: number; maxTexSize: number; maxFps: number; }
+export interface LauncherApp { instId: string; instName: string; appKey: string; name: string; }
+export interface ClientHelloMsg {
+  t: 'client_hello'; v: number; auth: string; profiles: string[];
+  maxStreams: number; maxTexSize: number; maxFps: number;
+  vw?: number; vh?: number; dpr?: number;
+}
 export interface ServerHelloMsg { t: 'server_hello'; v: number; profile: string; emitter: string; features: string[]; }
 export interface ErrorMsg { t: 'error'; code: number; msg: string; }
 export interface LayoutMsg { t: 'layout'; epoch: number; gutter: number; streams: LayoutStream[]; tiles: LayoutTile[]; }
@@ -36,9 +41,15 @@ export interface ImeMsg { t: 'ime'; winId: number; commit: string; preedit: stri
 export interface ClipboardMsg { t: 'clipboard'; text: string; seq: number; }
 export interface PingMsg { t: 'ping'; t0: number; }
 export interface PongMsg { t: 'pong'; t0: number; serverUs?: number; stats?: PongStats; }
+export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; }
+export interface AppListReqMsg { t: 'app_list_req'; }
+export interface AppListMsg { t: 'app_list'; enabled: boolean; reason: string; apps: LauncherApp[]; }
+export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string; }
+export interface AppLaunchAckMsg { t: 'app_launch_ack'; instId: string; appKey: string; ok: boolean; msg: string; }
 export type ControlMessage =
   | ClientHelloMsg | ServerHelloMsg | ErrorMsg | LayoutMsg | WinMetaMsg | WinCtrlMsg
-  | KeyframeReqMsg | PointerMsg | WheelMsg | KeyMsg | ImeMsg | ClipboardMsg | PingMsg | PongMsg;
+  | KeyframeReqMsg | PointerMsg | WheelMsg | KeyMsg | ImeMsg | ClipboardMsg | PingMsg | PongMsg
+  | ViewportMsg | AppListReqMsg | AppListMsg | AppLaunchMsg | AppLaunchAckMsg;
 
 export function encodeVideoHeader(h: VideoHeader): Uint8Array {
   const out = new Uint8Array(24), dv = new DataView(out.buffer);
@@ -98,18 +109,23 @@ const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFin
 export function parseServerMessage(json: string): ControlMessage | null {
   try {
     const m = JSON.parse(json);
-    return typeof m?.t === 'string' && (m.t !== 'layout' || (m.streams && m.tiles)) ? m : null;
+    if (!isObj(m) || typeof m.t !== 'string') return null;
+    if (m.t === 'layout' && (!Array.isArray(m.streams) || !Array.isArray(m.tiles))) return null;
+    if (m.t === 'app_list' && !Array.isArray(m.apps)) return null;
+    return m as unknown as ControlMessage;
   } catch { return null; }
 }
 
-// Strict validator covering all 14 control message types (tree-shaken out of web bundle).
+// Strict validator covering all v1.0 + v1.1 control message types (tree-shaken out of web bundle).
 function hasShape(o: unknown, spec: string): boolean {
   if (!isObj(o)) return false;
+  if (!spec) return true;
   for (const tok of spec.split(' ')) {
     const v = o[tok.slice(0, -2)], k = tok.at(-1);
     if (k === 'n' ? !isNum(v)
       : k === 's' ? typeof v !== 'string'
       : k === 'b' ? typeof v !== 'boolean'
+      : k === 'N' ? !(Array.isArray(v) && v.every(isNum))
       : !(Array.isArray(v) && v.every((x) => typeof x === 'string'))) return false;
   }
   return true;
@@ -117,6 +133,7 @@ function hasShape(o: unknown, spec: string): boolean {
 
 const STREAM_SPEC = 'id:n codec:s w:n h:n fps:n';
 const TILE_SPEC = 'winId:n streamId:n x:n y:n w:n h:n lw:n lh:n scale:n title:s appId:s parentWinId:n focused:b imeActive:b';
+const APP_SPEC = 'instId:s instName:s appKey:s name:s';
 const ALL_SPECS: Record<string, string> = {
   client_hello: 'v:n auth:s profiles:S maxStreams:n maxTexSize:n maxFps:n',
   server_hello: 'v:n profile:s emitter:s features:S',
@@ -132,16 +149,33 @@ const ALL_SPECS: Record<string, string> = {
   clipboard: 'text:s seq:n',
   ping: 't0:n',
   pong: 't0:n',
+  viewport: 'w:n h:n dpr:n cols:n visible:N',
+  app_list_req: '',
+  app_list: 'enabled:b reason:s',
+  app_launch: 'instId:s appKey:s',
+  app_launch_ack: 'instId:s appKey:s ok:b msg:s',
 };
 
 export function validateControlMessage(raw: unknown): ControlMessage | null {
   if (!isObj(raw) || typeof raw.t !== 'string') return null;
   const spec = ALL_SPECS[raw.t];
-  if (!spec || !hasShape(raw, spec)) return null;
+  if (spec === undefined || !hasShape(raw, spec)) return null;
+  if (raw.t === 'client_hello' && (
+    (raw.vw !== undefined && (!isNum(raw.vw) || raw.vw < 0)) ||
+    (raw.vh !== undefined && (!isNum(raw.vh) || raw.vh < 0)) ||
+    (raw.dpr !== undefined && (!isNum(raw.dpr) || raw.dpr <= 0))
+  )) return null;
+  if (raw.t === 'viewport' && (
+    (raw.w as number) < 0 || (raw.h as number) < 0 || (raw.dpr as number) <= 0 ||
+    (raw.cols !== 1 && raw.cols !== 2)
+  )) return null;
   if (raw.t === 'layout' && (
     !Array.isArray(raw.streams) || !Array.isArray(raw.tiles) ||
-    !raw.streams.every((s) => hasShape(s, STREAM_SPEC)) ||
-    !raw.tiles.every((t) => hasShape(t, TILE_SPEC))
+    !raw.streams.every((s) => hasShape(s, STREAM_SPEC) && (s as any).id > 0) ||
+    !raw.tiles.every((t) => hasShape(t, TILE_SPEC) && (t as any).streamId >= 0)
+  )) return null;
+  if (raw.t === 'app_list' && (
+    !Array.isArray(raw.apps) || !raw.apps.every((a) => hasShape(a, APP_SPEC))
   )) return null;
   if (raw.t === 'win_meta' && (
     (raw.title !== undefined && typeof raw.title !== 'string') ||

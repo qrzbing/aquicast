@@ -1,11 +1,12 @@
-// Browser DOM input bridge: delegated per-window pointer/touch/wheel, keyboard + fullscreen lock,
+// Browser DOM input bridge: delegated per-window pointer/touch/wheel with object-fit:contain
+// coordinate mapping, keyboard + fullscreen lock + Niri Alt+[/] and Alt+Wheel navigation,
 // touch modifier bar (XKB bitmask), hidden textarea IME composition, bidirectional clipboard.
 
-import { buildModMasks, codeToEvdev, mapPointerButton, normalizeWheel } from '../core/input_map.ts';
+import { buildModMasks, codeToEvdev, computeContainRect, mapPointerButton, normalizeWheel } from '../core/input_map.ts';
 import { getFocusedWinId, getTile, type LayoutState } from '../core/layout.ts';
 import { MAX_CLIPBOARD_BYTES, type ClipboardMsg, type ControlMessage, type PointerOp } from '../core/proto.ts';
 
-const downSet = new Set<number>(), MODS = [1, 4, 8, 64];
+const downSet = new Set<number>(), navSwallowed = new Set<string>(), MODS = [1, 4, 8, 64];
 export const D = document, W = window, nav = navigator, noop = () => {};
 export const on = (el: EventTarget, ev: string, fn: (e: any) => void, opt?: AddEventListenerOptions) => el.addEventListener(ev, fn, opt);
 export const tog = (el: Element, c: string, v?: boolean) => el.classList.toggle(c, v);
@@ -29,22 +30,33 @@ const sendClip = (text?: string | null) => text && new Blob([text]).size <= MAX_
 
 export function initInput(
   send: (m: ControlMessage) => void, lay: LayoutState, foc: (id: number) => void,
-  au: HTMLElement, wsEl: HTMLElement, ime: HTMLTextAreaElement, bar: HTMLElement,
+  isBlocked: () => boolean, onNav: (delta: number) => void, onScroll: (delta: number) => void,
+  wsEl: HTMLElement, ime: HTMLTextAreaElement, bar: HTMLElement,
 ): void {
   _send = send; _lay = lay; imeEl = ime; barEl = bar;
 
-  const cvId = (e: Event) => { const t = e.target as HTMLElement; return t?.tagName === 'CANVAS' ? (t.parentElement as any)._id : 0; };
+  const cvId = (e: Event) => { const t = e.target as HTMLElement; return t?.tagName === 'CANVAS' ? (t.parentElement as any)?._id || 0 : 0; };
   const loc = (e: MouseEvent, id: number) => {
-    const t = getTile(lay, id), r = (e.target as Element).getBoundingClientRect(), rw = r.width || 1, rh = r.height || 1;
-    const lw = t?.lw || rw, lh = t?.lh || rh;
-    return { x: cl((e.clientX - r.left) / rw * lw, lw), y: cl((e.clientY - r.top) / rh * lh, lh) };
+    const cv = e.target as HTMLCanvasElement, t = getTile(lay, id), r = cv.getBoundingClientRect();
+    const lw = t?.lw || r.width || 1, lh = t?.lh || r.height || 1;
+    const sw = (cv as any)._p ? cv.width : (t?.w || lw);
+    const sh = (cv as any)._p ? cv.height : (t?.h || lh);
+    const c = computeContainRect(r.width, r.height, sw, sh);
+    const cw = c.w || 1, ch = c.h || 1;
+    return {
+      x: cl((e.clientX - r.left - c.x) / cw * lw, lw),
+      y: cl((e.clientY - r.top - c.y) / ch * lh, lh),
+    };
   };
+
   const ptr = (e: PointerEvent) => {
     const id = cvId(e);
     if (!id) return;
     const k = e.type.slice(7), pt = e.pointerType, touch = pt === 'touch', pid = e.pointerId;
     const op: PointerOp = k === 'cancel' ? 'up' : k === 'out' ? 'leave' : (k as PointerOp), lv = op === 'leave';
-    if (op === 'down') pd(e), foc(id), cap(e.target as Element, pid);
+    if (op === 'down') {
+      pd(e); (D.activeElement as HTMLElement | null)?.blur?.(); foc(id); cap(e.target as Element, pid);
+    }
     if (lv && touch) return;
     const m: any = { t: 'pointer', winId: id, op: touch ? 'touch_' + op : op, src: touch || pt === 'ray' ? pt : 'mouse', ts: ets(e) };
     if (!lv) { Object.assign(m, loc(e, id)); touch ? (m.id = pid) : (m.btn = op === 'move' ? 0 : mapPointerButton(e.button)); }
@@ -52,7 +64,15 @@ export function initInput(
   };
   on(wsEl, 'contextmenu', (e: Event) => cvId(e) && pd(e));
   sp('down move up cancel out').forEach((k) => on(wsEl, 'pointer' + k, ptr));
+
+  // Plain wheel on <canvas> ALWAYS passes through to the Linux app; Alt+Wheel scrolls Niri columns.
   on(wsEl, 'wheel', (e: WheelEvent) => {
+    if (e.altKey) {
+      pd(e);
+      const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (d) onScroll(d > 0 ? 1 : -1);
+      return;
+    }
     const id = cvId(e);
     if (!id) return;
     pd(e);
@@ -60,17 +80,23 @@ export function initInput(
   }, { passive: false });
 
   const onKey = (ev: KeyboardEvent) => {
-    const id = fId(), c = ev.code, code = codeToEvdev(c);
-    if (!code || id == null || !au.hidden || comp || ev.isComposing) return;
+    if (isBlocked() || comp || ev.isComposing) return;
+    const c = ev.code, down = ev.type[3] === 'd';
+    if (down && ev.altKey && !ev.ctrlKey && !ev.metaKey && (c === 'BracketLeft' || c === 'BracketRight')) {
+      pd(ev); navSwallowed.add(c); onNav(c === 'BracketLeft' ? -1 : 1); return;
+    }
+    if (!down && navSwallowed.delete(c)) { pd(ev); return; }
+    const id = fId(), code = codeToEvdev(c);
+    if (!code || id == null) return;
     pd(ev);
-    const down = ev.type[3] === 'd', ms = (k: string) => ev.getModifierState(k);
+    const ms = (k: string) => ev.getModifierState(k);
     down ? downSet.add(code) : downSet.delete(code);
     const m = buildModMasks(ev, ms('CapsLock'), ms('NumLock'));
     sendKey(id, code, down, m.mods | vMod, m.locked, ets(ev));
     if (!down && !/Shift|Control|Alt|Meta|OS/.test(c)) syncMods(true);
   };
   on(W, 'keydown', onKey); on(W, 'keyup', onKey); on(W, 'blur', releaseAllKeys);
-  on(W, 'paste', (e: ClipboardEvent) => au.hidden && sendClip(e.clipboardData?.getData('text')));
+  on(W, 'paste', (e: ClipboardEvent) => !isBlocked() && sendClip(e.clipboardData?.getData('text')));
 
   const sendIme = (commit = '', preedit = '', delBefore = 0) => {
     const winId = fId();
@@ -91,7 +117,7 @@ export function initInput(
 export function releaseAllKeys(): void {
   const id = fId();
   if (id != null) downSet.forEach((c) => sendKey(id, c, false));
-  downSet.clear(); syncMods(true);
+  downSet.clear(); navSwallowed.clear(); syncMods(true);
 }
 
 export const setKeyboardLock = (a: boolean): void => {

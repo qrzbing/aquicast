@@ -11,7 +11,10 @@ export const AUTH_TIMEOUT_MS = 3000, PING_INTERVAL_MS = 2000, PONG_TIMEOUT_MS = 
 export const KEYFRAME_THROTTLE_MS = 250, STALL_QUEUE_LIMIT = 3, STALL_DURATION_MS = 150;
 
 export type SessionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'error';
-export interface ClientCaps { profiles: string[]; maxStreams: number; maxTexSize: number; maxFps: number; }
+export interface ClientViewport { vw?: number; vh?: number; dpr?: number; }
+export interface ClientCaps extends ClientViewport {
+  profiles: string[]; maxStreams: number; maxTexSize: number; maxFps: number;
+}
 export interface SessionStats {
   fps: number; rttMs: number; encLatUs: number; kbps: number;
   framesDecoded: number; dropped: number; profile: string; emitter: string;
@@ -38,12 +41,26 @@ export const sessionRoll = (s: Session, now: number): void => {
   if (dt >= 1e3) s._fps = (s._wF * 1e3 / dt) | 0, s._kbps = (s._wB * 8 / dt) | 0, s._wF = s._wB = 0, s._wAt = now;
 };
 
-export const sessionBeginConnect = (s: Session): void => { s._state = 'connecting'; s._err = ''; s._closeCode = 0; };
+export const sessionBeginConnect = (s: Session): void => {
+  s._state = 'connecting'; s._err = ''; s._closeCode = 0; s._features = [];
+};
 
-export const sessionOnOpen = (s: Session, auth: string, caps: ClientCaps, now: number): ClientHelloMsg => (
-  s._state = 'authenticating', s._pingAt = s._pongAt = s._wAt = now, s._wF = s._wB = 0,
-  { t: 'client_hello', v: PROTOCOL_VERSION, auth, ...caps }
-);
+export const sessionHasFeature = (s: Session, name: string): boolean => s._features.includes(name);
+
+export const sessionOnOpen = (
+  s: Session, auth: string, caps: ClientCaps, now: number, vp?: ClientViewport,
+): ClientHelloMsg => {
+  s._state = 'authenticating'; s._pingAt = s._pongAt = s._wAt = now; s._wF = s._wB = 0;
+  const m: ClientHelloMsg = {
+    t: 'client_hello', v: PROTOCOL_VERSION, auth,
+    profiles: caps.profiles, maxStreams: caps.maxStreams, maxTexSize: caps.maxTexSize, maxFps: caps.maxFps,
+  };
+  const vw = vp?.vw ?? caps.vw, vh = vp?.vh ?? caps.vh, dpr = vp?.dpr ?? caps.dpr;
+  if (vw != null) m.vw = vw;
+  if (vh != null) m.vh = vh;
+  if (dpr != null) m.dpr = dpr;
+  return m;
+};
 
 export function sessionOnControl(s: Session, m: ControlMessage, now: number): { reply?: PongMsg; fatal?: boolean } {
   const t = m.t;
@@ -64,7 +81,7 @@ export function sessionOnControl(s: Session, m: ControlMessage, now: number): { 
 
 export const sessionOnClose = (s: Session, code: number, reason = ''): void => {
   const f = isFatal(code);
-  s._closeCode = code; s._stall.clear(); s._kf.clear();
+  s._closeCode = code; s._stall.clear(); s._kf.clear(); s._features = [];
   s._state = f ? 'error' : 'disconnected';
   if (reason || f) s._err = reason || '' + code;
 };

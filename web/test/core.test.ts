@@ -4,21 +4,23 @@ import fs from 'node:fs';
 import {
   decodeVideoHeader, decodeVideoPacket, encodeVideoHeader, isAllowedCastWsOrigin,
   parseControlMessage, parseServerMessage, parseTokenFragment, uvInset, validateControlMessage,
-  type LayoutMsg, type LayoutTile, type WinCtrlMsg,
+  type LayoutMsg, type LayoutTile,
 } from '../core/proto.ts';
 import {
-  applyLayout, applyWinMeta, arrangeWindows, createLayoutState, focusWindow,
-  getExactEpoch, getFocusedWinId, getLatestLayout, getWindows, lookupLayoutEpoch,
-  moveWindow, recordFramePts, resetLayout, resizeWindow, resolveEpoch, resolveLayoutForFrame,
-  type TimerApi,
+  applyLayout, applyWinMeta, clampScroll, createLayoutState, focusWindow,
+  getEffectiveCols, getExactEpoch, getFocusedWinId, getLatestLayout, getOrderedWindows,
+  getVisibleWinIds, lookupLayoutEpoch, recordFramePts, resetLayout, resolveEpoch,
+  resolveLayoutForFrame, scrollColumns, scrollToWindow, setColumnMode,
 } from '../core/layout.ts';
 import {
   BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, LOCK_CAPS, LOCK_NUM,
-  MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, buildModMasks, codeToEvdev, mapPointerButton, normalizeWheel,
+  MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, buildModMasks, codeToEvdev,
+  computeContainRect, mapPointerButton, normalizeWheel,
 } from '../core/input_map.ts';
 import {
-  createSession, sessionBeginConnect, sessionGetStats, sessionOnClose, sessionOnControl,
-  sessionOnOpen, sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionTick,
+  createSession, sessionBeginConnect, sessionGetStats, sessionHasFeature, sessionOnClose,
+  sessionOnControl, sessionOnOpen, sessionRecordFrame, sessionReportQueue,
+  sessionRequestKeyframe, sessionTick,
 } from '../core/session.ts';
 import {
   buildFmp4InitSegment, buildFmp4MediaSegment, extractSpsPps, MseDecoderPool, splitAnnexBNals,
@@ -32,16 +34,22 @@ const toHex = (u: Uint8Array) => Buffer.from(u).toString('hex');
 const fromHex = (h: string) => new Uint8Array(Buffer.from(h, 'hex'));
 
 const makeTile = (winId: number, streamId = 1, focused = false): LayoutTile => ({
-  winId, streamId, x: 0, y: 0, w: 640, h: 480, lw: 640, lh: 480, scale: 1,
+  winId, streamId,
+  x: streamId ? 0 : 0, y: streamId ? 0 : 0, w: streamId ? 640 : 0, h: streamId ? 480 : 0,
+  lw: 640, lh: 480, scale: 1,
   title: `win-${winId}`, appId: `app-${winId}`, parentWinId: 0, focused, imeActive: false,
 });
 
-const makeLayout = (epoch: number, tiles: LayoutTile[], streams = [{ id: 1, codec: 'avc1.640033', w: 2560, h: 1440, fps: 60 }]): LayoutMsg => ({
+const makeLayout = (
+  epoch: number,
+  tiles: LayoutTile[],
+  streams = [{ id: 1, codec: 'avc1.640033', w: 2560, h: 1440, fps: 60 }],
+): LayoutMsg => ({
   t: 'layout', epoch, gutter: 64, streams, tiles,
 });
 
 // ---------------------------------------------------------------------------
-// 1. Golden Vectors Parity (spec/vectors/vectors.json)
+// 1. Golden Vectors Parity (spec/vectors/vectors.json) & v1.1 Protocol Codec
 // ---------------------------------------------------------------------------
 
 test('vectors: binaryHeaders 24B big-endian encode & decode parity', () => {
@@ -105,7 +113,7 @@ test('vectors: originChecks CSWSH origin validation parity + edge cases', () => 
   assert.equal(isAllowedCastWsOrigin('http://127.0.0.1:18765', '127.0.0.1:18765/ws'), false);
 });
 
-test('vectors: all 14 controlMessages validate, forward-compat, and reject malformed', () => {
+test('vectors: all 14 v1.0 controlMessages validate, forward-compat, and reject malformed', () => {
   assert.equal(vectors.controlMessages.length, 14);
   const seen = new Set<string>();
   for (const m of vectors.controlMessages) {
@@ -129,6 +137,72 @@ test('vectors: all 14 controlMessages validate, forward-compat, and reject malfo
   assert.equal(validateControlMessage({ t: 'win_meta', winId: 1, title: 42 }), null);
 });
 
+test('proto v1.1: viewport, launcher messages, client_hello vw/vh/dpr, and Mode 3 culled streamId=0 tiles', () => {
+  const validV11 = [
+    {
+      t: 'client_hello', v: 1, auth: '0123456789abcdef0123456789abcdef',
+      profiles: ['atlas-h264'], maxStreams: 4, maxTexSize: 4096, maxFps: 60,
+      vw: 1440, vh: 876, dpr: 2.0,
+    },
+    {
+      t: 'server_hello', v: 1, profile: 'atlas-h264', emitter: 'oronix',
+      features: ['ime', 'clipboard', 'resize', 'multi-window', 'viewport', 'active-set', 'launcher'],
+    },
+    { t: 'viewport', w: 1440, h: 876, dpr: 2.0, cols: 1, visible: [3] },
+    { t: 'viewport', w: 1440, h: 876, dpr: 1.5, cols: 2, visible: [2, 3] },
+    { t: 'viewport', w: 1440, h: 876, dpr: 1.0, cols: 1, visible: [] },
+    {
+      t: 'layout', epoch: 5, gutter: 64,
+      streams: [{ id: 1, codec: 'avc1.640033', w: 1440, h: 876, fps: 60 }],
+      tiles: [
+        makeTile(1, 0, false), // Mode 3 offscreen culled tile
+        makeTile(2, 1, true),  // Visible active tile
+      ],
+    },
+    { t: 'layout', epoch: 6, gutter: 64, streams: [], tiles: [] },
+    { t: 'app_list_req' },
+    {
+      t: 'app_list', enabled: true, reason: '',
+      apps: [{ instId: 'debian', instName: 'Debian', appKey: 'foot', name: 'Foot Terminal' }],
+    },
+    { t: 'app_list', enabled: false, reason: 'disabled_in_settings', apps: [] },
+    { t: 'app_launch', instId: 'debian', appKey: 'foot' },
+    { t: 'app_launch_ack', instId: 'debian', appKey: 'foot', ok: true, msg: '' },
+    { t: 'app_launch_ack', instId: 'debian', appKey: 'bad', ok: false, msg: 'not_allowlisted' },
+  ];
+
+  for (const m of validV11) {
+    assert.deepEqual(validateControlMessage(m), m, `v1.1 validate ${m.t}`);
+    assert.deepEqual(parseControlMessage(JSON.stringify(m)), m, `v1.1 parse ${m.t}`);
+    assert.deepEqual(parseServerMessage(JSON.stringify(m)), m, `v1.1 serverParse ${m.t}`);
+  }
+
+  // Rejections for malformed v1.1 messages
+  assert.equal(validateControlMessage({
+    t: 'client_hello', v: 1, auth: 'abc', profiles: ['atlas-h264'], maxStreams: 4, maxTexSize: 4096, maxFps: 60,
+    vw: '1440',
+  }), null);
+  assert.equal(validateControlMessage({
+    t: 'client_hello', v: 1, auth: 'abc', profiles: ['atlas-h264'], maxStreams: 4, maxTexSize: 4096, maxFps: 60,
+    dpr: 0,
+  }), null);
+  assert.equal(validateControlMessage({ t: 'viewport', w: 1440, h: 876, dpr: 2, cols: 3, visible: [1] }), null);
+  assert.equal(validateControlMessage({ t: 'viewport', w: -1, h: 876, dpr: 2, cols: 1, visible: [] }), null);
+  assert.equal(validateControlMessage({ t: 'viewport', w: 1440, h: 876, dpr: 0, cols: 1, visible: [] }), null);
+  assert.equal(validateControlMessage({ t: 'viewport', w: 1440, h: 876, dpr: 2, cols: 1, visible: ['1'] }), null);
+  assert.equal(validateControlMessage({
+    t: 'layout', epoch: 7, gutter: 64, streams: [], tiles: [{ ...makeTile(1, 0), streamId: -1 }],
+  }), null);
+  assert.equal(validateControlMessage({
+    t: 'layout', epoch: 7, gutter: 64, streams: [{ id: 0, codec: 'avc1.640033', w: 1280, h: 720, fps: 60 }], tiles: [],
+  }), null);
+  assert.equal(validateControlMessage({ t: 'app_list', enabled: true, reason: '', apps: [{ instId: 'a' }] }), null);
+  assert.equal(validateControlMessage({ t: 'app_list', enabled: true, reason: '', apps: 'not-array' }), null);
+  assert.equal(parseServerMessage(JSON.stringify({ t: 'app_list', enabled: true, reason: '' })), null);
+  assert.equal(validateControlMessage({ t: 'app_launch', instId: 'debian' }), null);
+  assert.equal(validateControlMessage({ t: 'app_launch_ack', instId: 'debian', appKey: 'foot', ok: 'yes', msg: '' }), null);
+});
+
 test('proto: parseTokenFragment parses and sanitizes #token=', () => {
   assert.equal(parseTokenFragment('#token=0123456789abcdef0123456789abcdef'), '0123456789abcdef0123456789abcdef');
   assert.equal(parseTokenFragment('#a=1&token=deadbeef&b=2'), 'deadbeef');
@@ -142,7 +216,7 @@ test('proto: parseTokenFragment parses and sanitizes #token=', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. Layout Ring Buffers, Diffing & Floating Window State
+// 2. Layout Ring Buffers & Niri Horizontal Scrolling Columns Model
 // ---------------------------------------------------------------------------
 
 test('layout: 8-epoch ring buffer and 16-entry per-stream ptsUs -> epoch lookup', () => {
@@ -169,88 +243,150 @@ test('layout: 8-epoch ring buffer and 16-entry per-stream ptsUs -> epoch lookup'
   assert.equal(resolveLayoutForFrame(lay, 1, 999999)?.epoch, 10);
 });
 
-test('layout: diffing, win_meta without epoch bump, cascade/tile/drag/focus/debounced resize', () => {
-  let nextId = 1;
-  const timers = new Map<number, { fn: () => void; ms: number }>();
-  const mockTimer: TimerApi = {
-    setTimeout: (fn, ms) => { const id = nextId++; timers.set(id, { fn, ms }); return id; },
-    clearTimeout: (id) => { timers.delete(id); },
-  };
-  const lay = createLayoutState(mockTimer);
-  const vp = { w: 1280, h: 720 };
+test('layout: Niri append-right ordering, auto-focus/scroll, 1-col vs 2-col, narrow collapse, and window close', () => {
+  const lay = createLayoutState();
+  const wide = { w: 1440, h: 900 };
+  const narrow = { w: 600, h: 900 };
 
-  // 1 window -> auto-maximizes
-  const d1 = applyLayout(lay, makeLayout(1, [makeTile(10, 1, true)]), vp);
+  assert.deepEqual(getVisibleWinIds(lay, wide), []);
+  assert.equal(getEffectiveCols(lay, wide), 1);
+
+  // Open window 10
+  const d1 = applyLayout(lay, makeLayout(1, [makeTile(10, 1, true)]), wide);
   assert.equal(d1.addedStreams.length, 1);
   assert.equal(d1.addedWindows.length, 1);
-  assert.equal(d1.removedWindows.length, 0);
-  let wins = getWindows(lay);
-  assert.equal(wins.length, 1);
-  assert.deepEqual([wins[0].x, wins[0].y, wins[0].w, wins[0].h], [0, 0, 1280, 720]);
+  assert.deepEqual(getOrderedWindows(lay).map((w) => w.winId), [10]);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [10]);
+  assert.equal(getFocusedWinId(lay), 10);
 
-  // Add 2nd window -> cascades both on desktop
+  // Even when 2-col mode is requested with <= 1 window, effective cols collapses to 1
+  assert.equal(setColumnMode(lay, 2, wide), 1);
+  assert.equal(lay._cols, 2);
+  assert.equal(getEffectiveCols(lay, wide), 1);
+
+  // Open window 20 -> appends on right, auto-focuses 20, effective cols becomes 2!
   const d2 = applyLayout(
     lay,
     makeLayout(2, [makeTile(10, 1, true), makeTile(20, 1, false)], [{ id: 1, codec: 'hvc1.1.6.L123.B0', w: 2560, h: 1440, fps: 60 }]),
-    vp,
+    wide,
   );
   assert.equal(d2.updatedStreams.length, 1);
   assert.equal(d2.addedWindows.length, 1);
-  assert.equal(d2.updatedWindows.length, 1);
-  wins = getWindows(lay);
-  assert.equal(wins.length, 2);
-  assert.ok(wins[1].x > wins[0].x && wins[1].y > wins[0].y);
+  assert.deepEqual(getOrderedWindows(lay).map((w) => w.winId), [10, 20]);
+  assert.equal(getFocusedWinId(lay), 20);
+  assert.equal(getEffectiveCols(lay, wide), 2);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [10, 20]);
 
-  // Tile layout places side-by-side without overlap
-  arrangeWindows(lay, vp, true);
-  wins = getWindows(lay);
-  assert.equal(wins[0].x, 0);
-  assert.equal(wins[1].x, 640);
-  assert.equal(wins[0].w, 640);
+  // Narrow viewport (< 720px) collapses 2-col to effective 1-col
+  assert.equal(getEffectiveCols(lay, narrow), 1);
+  assert.equal(scrollToWindow(lay, 20, narrow), true);
+  assert.deepEqual(getVisibleWinIds(lay, narrow), [20]);
 
-  // Focus raises z-order
-  assert.equal(focusWindow(lay, 10), true);
-  assert.equal(getFocusedWinId(lay), 10);
-  assert.equal(getWindows(lay).at(-1)?.winId, 10);
+  // Switch back to 1-col mode on wide viewport: keeps focused window 20 visible
+  assert.equal(setColumnMode(lay, 1, wide), 1);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20]);
+  assert.equal(lay._scrollIdx, 1);
 
-  // Drag clamping keeps window reachable
-  const moved = moveWindow(lay, 10, -2000, -50, vp);
-  assert.ok(moved);
-  assert.equal(moved.x, 80 - moved.w);
-  assert.equal(moved.y, 0);
+  // Open window 30 -> appends on right (order [10, 20, 30]), auto-focuses & scrolls to 30
+  applyLayout(lay, makeLayout(3, [makeTile(30, 1, false), makeTile(10, 0, false), makeTile(20, 0, false)]), wide);
+  assert.deepEqual(getOrderedWindows(lay).map((w) => w.winId), [10, 20, 30]);
+  assert.equal(getFocusedWinId(lay), 30);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [30]);
+  assert.equal(lay._scrollIdx, 2);
+
+  // scrollColumns clamping in 1-col mode
+  assert.equal(scrollColumns(lay, 1, wide), false); // already at right bound
+  assert.equal(scrollColumns(lay, -1, wide), true);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20]);
+  assert.equal(scrollColumns(lay, -5, wide), true);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [10]);
+  assert.equal(scrollColumns(lay, -1, wide), false); // already at left bound
+
+  // focusWindow scrolls target into view & updates focused flags
+  assert.equal(focusWindow(lay, 999, wide), false);
+  assert.equal(focusWindow(lay, 30, wide), true);
+  assert.equal(getFocusedWinId(lay), 30);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [30]);
+  assert.equal(lay._wins.get(30)?.focused, true);
+  assert.equal(lay._wins.get(10)?.focused, false);
+
+  // 2-col mode with 3 windows: scrollToWindow minimal movement
+  setColumnMode(lay, 2, wide);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20, 30]); // kept focused 30 visible
+  assert.equal(scrollToWindow(lay, 20, wide), true);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20, 30]); // already visible -> no jump
+  assert.equal(scrollToWindow(lay, 10, wide), true);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [10, 20]);
+  assert.equal(scrollToWindow(lay, 30, wide), true);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20, 30]);
 
   // win_meta updates title & imeActive without bumping epoch
-  const meta = applyWinMeta(lay, { t: 'win_meta', winId: 10, title: 'nvim', imeActive: true });
+  const meta = applyWinMeta(lay, { t: 'win_meta', winId: 30, title: 'nvim', imeActive: true });
   assert.equal(meta?.title, 'nvim');
   assert.equal(meta?.imeActive, true);
-  assert.equal(getLatestLayout(lay)?.epoch, 2);
+  assert.equal(getLatestLayout(lay)?.epoch, 3);
 
-  // Resize debounce (200ms): rapid resizes only commit the last one
-  const emitted: WinCtrlMsg[] = [];
-  resizeWindow(lay, 10, 800, 600, 1.5, (m) => emitted.push(m));
-  resizeWindow(lay, 10, 900, 624, 1.5, (m) => emitted.push(m));
-  assert.equal(timers.size, 1);
-  const [[tid, entry]] = [...timers.entries()];
-  assert.equal(entry.ms, 200);
-  timers.delete(tid);
-  entry.fn();
-  assert.deepEqual(emitted, [{ t: 'win_ctrl', winId: 10, op: 'resize', w: 900, h: 600, scale: 1.5 }]);
+  // Close window to the LEFT of scrollIdx (close 10 while viewing [20, 30]): scrollIdx shifts 1 -> 0 so [20, 30] stay in view!
+  const d4 = applyLayout(lay, makeLayout(4, [makeTile(20, 1, false), makeTile(30, 1, true)]), wide);
+  assert.deepEqual(d4.removedWindows, [10]);
+  assert.deepEqual(getOrderedWindows(lay).map((w) => w.winId), [20, 30]);
+  assert.equal(lay._scrollIdx, 0);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20, 30]);
 
-  // Pending resize cancelled when window closes; remaining single window auto-maximizes
-  resizeWindow(lay, 20, 700, 500, 1, (m) => emitted.push(m));
-  assert.equal(timers.size, 1);
-  const d3 = applyLayout(lay, makeLayout(3, [makeTile(10, 1, true)]), vp);
-  assert.deepEqual(d3.removedWindows, [20]);
-  assert.equal(timers.size, 0);
-  assert.deepEqual([getWindows(lay)[0].w, getWindows(lay)[0].h], [1280, 720]);
+  // Close focused rightmost window (30) -> clamps scrollIdx & collapses effective cols to 1
+  applyLayout(lay, makeLayout(5, [makeTile(20, 1, false)]), wide);
+  assert.deepEqual(getVisibleWinIds(lay, wide), [20]);
+  assert.equal(getFocusedWinId(lay), 20);
+  assert.equal(getEffectiveCols(lay, wide), 1);
+
+  // Close last window -> 0 windows, empty visible list
+  applyLayout(lay, makeLayout(6, [], []), wide);
+  assert.deepEqual(getOrderedWindows(lay), []);
+  assert.deepEqual(getVisibleWinIds(lay, wide), []);
+  assert.equal(getFocusedWinId(lay), null);
+});
+
+test('layout: 6+ windows with Mode 3 culled tiles preserve metadata and navigation', () => {
+  const lay = createLayoutState();
+  const vp = { w: 1440, h: 876 };
+
+  // Open 6 windows where only window 6 is streamed and 1..5 are culled (streamId: 0, w: 0, h: 0)
+  const tiles = [1, 2, 3, 4, 5, 6].map((id) => makeTile(id, id === 6 ? 1 : 0, id === 6));
+  applyLayout(lay, makeLayout(1, tiles), vp);
+
+  assert.equal(getOrderedWindows(lay).length, 6);
+  assert.equal(lay._wins.get(1)?.streamId, 0);
+  assert.equal(lay._wins.get(1)?.lw, 640);
+  assert.equal(lay._wins.get(1)?.title, 'win-1');
+  assert.deepEqual(getVisibleWinIds(lay, vp), [6]);
+
+  // Switch to 2-col mode and scroll through 6 columns
+  setColumnMode(lay, 2, vp);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [5, 6]);
+  assert.equal(scrollColumns(lay, -2, vp), true);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [3, 4]);
+
+  // Close window 2 (left of scrollIdx=2) -> keeps [3, 4] in view (scrollIdx shifts 2 -> 1)
+  const remaining = [1, 3, 4, 5, 6].map((id) => makeTile(id, id === 3 || id === 4 ? 1 : 0, id === 3));
+  applyLayout(lay, makeLayout(2, remaining), vp);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [3, 4]);
+  assert.equal(clampScroll(lay, vp), 1);
+
+  // Close windows 5 & 6 while at scrollIdx=2 -> clamps cleanly
+  scrollColumns(lay, 2, vp);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [5, 6]);
+  applyLayout(lay, makeLayout(3, [1, 3, 4].map((id) => makeTile(id, id === 4 ? 1 : 0, id === 4))), vp);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [3, 4]);
 
   resetLayout(lay);
   assert.equal(getLatestLayout(lay), null);
-  assert.equal(getWindows(lay).length, 0);
+  assert.equal(getOrderedWindows(lay).length, 0);
+  assert.deepEqual(getVisibleWinIds(lay, vp), []);
+  assert.equal(getFocusedWinId(lay), null);
 });
 
 // ---------------------------------------------------------------------------
-// 3. Input Mapping (evdev, XKB masks, pointer buttons, wheel)
+// 3. Input Mapping (evdev, XKB masks, pointer buttons, wheel, contain rect)
 // ---------------------------------------------------------------------------
 
 test('input_map: evdev keycodes, XKB masks, pointer buttons, wheel normalization', () => {
@@ -261,6 +397,8 @@ test('input_map: evdev keycodes, XKB masks, pointer buttons, wheel normalization
   assert.equal(codeToEvdev('KeyA'), 30);
   assert.equal(codeToEvdev('KeyZ'), 44);
   assert.equal(codeToEvdev('KeyM'), 50);
+  assert.equal(codeToEvdev('BracketLeft'), 26);
+  assert.equal(codeToEvdev('BracketRight'), 27);
   assert.equal(codeToEvdev('Enter'), 28);
   assert.equal(codeToEvdev('Space'), 57);
   assert.equal(codeToEvdev('F1'), 59);
@@ -307,21 +445,55 @@ test('input_map: evdev keycodes, XKB masks, pointer buttons, wheel normalization
   assert.deepEqual(normalizeWheel(0, -1, 2), { dx: 0, dy: -120, discrete: true });
 });
 
+test('input_map: computeContainRect aspect-ratio letterboxing & pillarboxing math', () => {
+  // Exact match & HiDPI exact aspect match
+  assert.deepEqual(computeContainRect(1440, 876, 1440, 876), { x: 0, y: 0, w: 1440, h: 876 });
+  assert.deepEqual(computeContainRect(720, 438, 1440, 876), { x: 0, y: 0, w: 720, h: 438 });
+
+  // Pillarbox: 16:9 box (1600x900) containing 4:3 video (800x600) -> 1200x900 centered at x=200
+  assert.deepEqual(computeContainRect(1600, 900, 800, 600), { x: 200, y: 0, w: 1200, h: 900 });
+
+  // Letterbox: portrait box (600x1000) containing 16:9 video (1600x900) -> 600x337.5 centered at y=331.25
+  assert.deepEqual(computeContainRect(600, 1000, 1600, 900), { x: 0, y: 331.25, w: 600, h: 337.5 });
+
+  // Degenerate / uninitialized dimensions
+  assert.deepEqual(computeContainRect(1000, 600, 0, 0), { x: 0, y: 0, w: 1000, h: 600 });
+  assert.deepEqual(computeContainRect(0, 600, 800, 600), { x: 0, y: 0, w: 0, h: 0 });
+  assert.deepEqual(computeContainRect(800, 0, 800, 600), { x: 0, y: 0, w: 0, h: 0 });
+});
+
 // ---------------------------------------------------------------------------
-// 4. Session State Machine (auth, heartbeat, throttle, stall, stats)
+// 4. Session State Machine (auth, vw/vh/dpr, features, heartbeat, throttle, stall, stats)
 // ---------------------------------------------------------------------------
 
-test('session: auth handshake, ping/pong heartbeat & timeout, keyframe throttle, stall, stats', () => {
+test('session: auth handshake with vw/vh/dpr, sessionHasFeature, ping/pong, keyframe throttle, stall, stats', () => {
   const s = createSession();
   const caps = { profiles: ['atlas-hevc', 'atlas-h264'], maxStreams: 4, maxTexSize: 4096, maxFps: 60 };
 
   sessionBeginConnect(s);
   assert.equal(s._state, 'connecting');
+  assert.equal(sessionHasFeature(s, 'launcher'), false);
 
-  const hello = sessionOnOpen(s, '0123456789abcdef0123456789abcdef', caps, 1000);
+  // v1.0 style (no vw/vh/dpr) omits optional keys
+  const helloV10 = sessionOnOpen(s, '0123456789abcdef0123456789abcdef', caps, 1000);
   assert.equal(s._state, 'authenticating');
-  assert.equal(hello.t, 'client_hello');
-  assert.equal(hello.v, 1);
+  assert.equal(helloV10.t, 'client_hello');
+  assert.equal(helloV10.v, 1);
+  assert.equal('vw' in helloV10, false);
+
+  // v1.1 style via caps fields
+  const helloV11a = sessionOnOpen(s, '0123456789abcdef0123456789abcdef', { ...caps, vw: 1440, vh: 876, dpr: 2 }, 1000);
+  assert.equal(helloV11a.vw, 1440);
+  assert.equal(helloV11a.vh, 876);
+  assert.equal(helloV11a.dpr, 2);
+  assert.ok(validateControlMessage(helloV11a));
+
+  // v1.1 style via 5th viewport arg
+  const helloV11b = sessionOnOpen(s, '0123456789abcdef0123456789abcdef', caps, 1000, { vw: 1280, vh: 720, dpr: 1.5 });
+  assert.equal(helloV11b.vw, 1280);
+  assert.equal(helloV11b.vh, 720);
+  assert.equal(helloV11b.dpr, 1.5);
+  assert.ok(validateControlMessage(helloV11b));
 
   // Auth timeout at 3000ms
   assert.deepEqual(sessionTick(s, 3999), {});
@@ -330,12 +502,20 @@ test('session: auth handshake, ping/pong heartbeat & timeout, keyframe throttle,
   assert.deepEqual(sessionTick(sTimeout, 4000), { timedOut: 'auth' });
   assert.equal(sTimeout._state, 'error');
 
-  // Complete handshake
+  // Complete handshake with v1.1 features
   assert.deepEqual(
-    sessionOnControl(s, { t: 'server_hello', v: 1, profile: 'atlas-h264', emitter: 'oronix', features: ['ime'] }, 1050),
+    sessionOnControl(s, {
+      t: 'server_hello', v: 1, profile: 'atlas-h264', emitter: 'oronix',
+      features: ['ime', 'viewport', 'active-set', 'launcher'],
+    }, 1050),
     {},
   );
   assert.equal(s._state, 'connected');
+  assert.equal(sessionHasFeature(s, 'ime'), true);
+  assert.equal(sessionHasFeature(s, 'viewport'), true);
+  assert.equal(sessionHasFeature(s, 'active-set'), true);
+  assert.equal(sessionHasFeature(s, 'launcher'), true);
+  assert.equal(sessionHasFeature(s, 'nonexistent'), false);
 
   // Bidirectional ping/pong + RTT & stats
   assert.deepEqual(sessionOnControl(s, { t: 'ping', t0: 555 }, 1100), { reply: { t: 'pong', t0: 555 } });
@@ -353,6 +533,7 @@ test('session: auth handshake, ping/pong heartbeat & timeout, keyframe throttle,
   // Reconnect & test keyframe throttle (>=250ms per stream)
   sessionOnOpen(s, 'tok', caps, 20000);
   sessionOnControl(s, { t: 'server_hello', v: 1, profile: 'atlas-h264', emitter: 'oronix', features: [] }, 20010);
+  assert.equal(sessionHasFeature(s, 'launcher'), false);
   assert.deepEqual(sessionRequestKeyframe(s, 1, 'stall', 20100), { t: 'keyframe_req', streamId: 1, reason: 'stall' });
   assert.equal(sessionRequestKeyframe(s, 1, 'stall', 20349), null);
   assert.deepEqual(sessionRequestKeyframe(s, 2, 'stall', 20200), { t: 'keyframe_req', streamId: 2, reason: 'stall' });
@@ -378,10 +559,11 @@ test('session: auth handshake, ping/pong heartbeat & timeout, keyframe throttle,
   assert.ok(st.fps >= 28 && st.fps <= 31, `unexpected fps=${st.fps}`);
   assert.ok(st.kbps > 0);
 
-  // Fatal close codes
+  // Fatal close codes clear features
   sessionOnClose(s, 4001, 'invalid_auth');
   assert.equal(s._state, 'error');
   assert.equal(s._closeCode, 4001);
+  assert.equal(sessionHasFeature(s, 'viewport'), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -572,7 +754,7 @@ test('mse: buildFmp4MediaSegment emits valid moof/tfdt/trun/mdat and key vs delt
   assert.equal(u32At(deltaTrun, 20), 0x01010000);     // non-keyframe sample_flags
 });
 
-test('mse: MseDecoderPool handles ManagedMediaSource, serialized queue, 0-FPS IDR paint, live-edge snap, trim, and discontinuity', () => {
+test('mse: MseDecoderPool handles ManagedMediaSource, serialized queue, 0-FPS IDR paint, live-edge snap, trim, discontinuity, and empty sync([])', () => {
   const g = globalThis as any;
   const orig = {
     document: g.document,
@@ -721,10 +903,12 @@ test('mse: MseDecoderPool handles ManagedMediaSource, serialized queue, 0-FPS ID
     createdSb.finish();
     const lastMoof = parseBoxes(appended.at(-1)!)[0];
     const lastTfdt = parseBoxes(parseBoxes(lastMoof.body)[1].body)[1].body;
-    assert.equal(u32At(lastTfdt, 8), 2 * 1500); // frame index 2 (0=IDR, 1=delta, 2=recovery IDR; dropped backlog left no gap!)
+    assert.equal(u32At(lastTfdt, 8), 2 * 1500);
 
-    pool.closeAll();
+    // Mode 3 0-visible-window empty streams closes unused decoders cleanly
+    pool.sync([]);
     assert.deepEqual(drops, [1]);
+    pool.closeAll();
   } finally {
     Object.assign(g, orig);
   }

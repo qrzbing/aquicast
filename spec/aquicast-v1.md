@@ -218,3 +218,67 @@ For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
    ```
    - For per-window streams where `tile = (0, 0, texW, texH)`, this exact same formula degenerates to `[0.5/W .. 1 - 0.5/W]`, matching `CLAMP_TO_EDGE` with zero special-casing.
    - Emitters packing atlases MUST align tile origins to 64 px CTU boundaries, leave `gutter = 64` px black separation, and clamp/repeat 2 px border pixels where applicable.
+
+---
+
+## 5. v1.1 Backward-Compatible Extensions
+
+Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, and an allowlisted remote app launcher. Unknown JSON fields and optional capabilities remain safely ignorable by v1.0 peers.
+
+### 5.1 Handshake Capabilities & Initial Viewport
+
+1. **`client_hello` optional viewport fields** (Client → Emitter):
+   - `"vw"` (`number`, optional): workspace CSS logical width in pixels.
+   - `"vh"` (`number`, optional): workspace CSS logical height in pixels.
+   - `"dpr"` (`number`, optional): `window.devicePixelRatio` (`> 0`).
+2. **`server_hello.features` additions** (Emitter → Client):
+   - `"viewport"`: emitter accepts `viewport` messages and dynamically sizes active windows to match the client workspace and column mode.
+   - `"active-set"`: emitter supports Mode 3 offscreen culling based on `viewport.visible`.
+   - `"launcher"`: emitter exposes the allowlisted remote app launcher messages (`app_list_req` / `app_list` / `app_launch` / `app_launch_ack`).
+
+### 5.2 Dynamic Viewport & Active-Set Reporting
+
+15. **`viewport`** (Client → Emitter)
+    ```json
+    {"t": "viewport", "w": 1440, "h": 876, "dpr": 2.0, "cols": 1, "visible": [3]}
+    ```
+    - `w`, `h`: workspace CSS logical dimensions (`>= 0`).
+    - `dpr`: client device pixel ratio (`> 0`).
+    - `cols`: active column layout mode — `1` (100% single column) or `2` (50%/50% dual column).
+    - `visible`: ordered array of `winId`s currently visible in the viewport (`1` or `2` entries; `[]` when 0 windows are open).
+    - Clients debounce viewport updates (`~200 ms` on window resize, `~50 ms` on column scroll / mode / visibility changes) and deduplicate identical `(w, h, dpr, cols, visible)` payloads.
+
+### 5.3 Mode 3 Offscreen Culled Tiles in `layout`
+
+- `layout.tiles[]` MUST continue listing **all** open windows (up to 64) so clients retain complete tab/column ordering and metadata.
+- Visible tiles carry `streamId > 0`, `w > 0`, `h > 0`.
+- Offscreen culled tiles carry `streamId: 0, x: 0, y: 0, w: 0, h: 0` while preserving `lw`, `lh`, `scale`, `title`, `appId`, `parentWinId`, `focused`, and `imeActive`.
+- **Client snapshot invariant**: Receivers MUST NOT clear or resize an offscreen window's `<canvas>` when `streamId === 0 || w < 1 || h < 1`, preserving its last rendered frame as an instant scroll snapshot until a fresh frame arrives.
+- When 0 windows are visible, `layout.streams` MAY be empty (`[]`), and clients cleanly close unused decoders.
+
+### 5.4 Allowlisted Remote App Launcher
+
+16. **`app_list_req`** (Client → Emitter)
+    ```json
+    {"t": "app_list_req"}
+    ```
+17. **`app_list`** (Emitter → Client)
+    ```json
+    {
+      "t": "app_list",
+      "enabled": true,
+      "reason": "",
+      "apps": [
+        {"instId": "debian", "instName": "Debian", "appKey": "foot", "name": "Foot Terminal"}
+      ]
+    }
+    ```
+    - When `enabled` is `false`, `reason` carries an optional human-readable explanation and `apps` is `[]`.
+18. **`app_launch`** (Client → Emitter)
+    ```json
+    {"t": "app_launch", "instId": "debian", "appKey": "foot"}
+    ```
+19. **`app_launch_ack`** (Emitter → Client)
+    ```json
+    {"t": "app_launch_ack", "instId": "debian", "appKey": "foot", "ok": true, "msg": ""}
+    ```

@@ -43,10 +43,11 @@ export function uploadFrame(sid: number, f: FrameSource): void {
 }
 
 export function renderTile(sid: number, tile: LayoutTile, dstEl: HTMLCanvasElement): void {
+  if (sid < 1) return;
   const e = streams.get(sid), x = tile.x, y = tile.y, w = tile.w | 0, h = tile.h | 0;
   if (!e || w < 1 || h < 1) return;
   const f = e._f as any, sw = f.videoWidth ?? f.displayWidth, sh = f.videoHeight ?? f.displayHeight;
-  if (f.readyState < 2 || !sw || !sh) return;
+  if (f.readyState < 2 || !sw || !sh || x + w > sw || y + h > sh) return;
   if (dstEl.width !== w || dstEl.height !== h) dstEl.width = w, dstEl.height = h;
   const dst = dstEl.getContext('2d')!, g = ok(), t = e._t;
   if (g && t) {
@@ -57,6 +58,7 @@ export function renderTile(sid: number, tile: LayoutTile, dstEl: HTMLCanvasEleme
     g.uniform4f(uLoc, uv.u0, uv.v0, uv.u1, uv.v1); g.drawArrays(5, 0, 4);
     dst.drawImage(gc, 0, 0);
   } else dst.drawImage(f, x + 0.5, y + 0.5, w - 1, h - 1, 0, 0, w, h);
+  (dstEl as any)._p = 1;
 }
 
 export function removeStreamTex(sid: number): void {

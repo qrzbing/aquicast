@@ -34,3 +34,14 @@ export function normalizeWheel(dx: number, dy: number, mode: number): { dx: numb
   const k = mode === 1 ? 15 : mode ? 120 : discrete ? 15 / a : 1;
   return { dx: dx * k || 0, dy: dy * k || 0, discrete };
 }
+
+export interface ContainRect { x: number; y: number; w: number; h: number; }
+
+// Compute the letterboxed `object-fit: contain` sub-rect of (srcW x srcH) inside (boxW x boxH).
+export function computeContainRect(boxW: number, boxH: number, srcW: number, srcH: number): ContainRect {
+  if (boxW <= 0 || boxH <= 0) return { x: 0, y: 0, w: 0, h: 0 };
+  if (srcW <= 0 || srcH <= 0) return { x: 0, y: 0, w: boxW, h: boxH };
+  const s = Math.min(boxW / srcW, boxH / srcH);
+  const w = srcW * s, h = srcH * s;
+  return { x: (boxW - w) / 2, y: (boxH - h) / 2, w, h };
+}

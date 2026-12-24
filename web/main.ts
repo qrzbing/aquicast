@@ -1,21 +1,16 @@
-// Aquicast v1.2 Web Client entry point: Niri horizontal scrolling columns (Hub),
-// VR 1-to-N independent single-window fan-out (#win=auto|<id>), modal child stack routing,
+// Aquicast v1.3 Web Client entry point: unified Hyprland-style multi-workspace (1..9),
+// Niri horizontal scrolling columns per workspace, collaborative peer viewing,
 // dynamic viewport sizing, Mode 3 offscreen culling, allowlisted app launcher, and transfer side-channels.
 
 import {
-  buildCleanHash, buildWindowLaunchUrl, createFanoutState, fanoutMarkAwaitLaunch,
-  fanoutOnDisconnect, fanoutOnLayout, fanoutPinWindow, fanoutSetAuto, fanoutSetWorkspace,
-  getFanoutActiveWinId, getFanoutPinHint, getFanoutVisibleWinIds, getModalParentTitle,
-  getOrCreateClientId, type FanoutLayoutResult,
-} from './core/fanout.ts';
-import {
-  applyWinMeta, clampScroll, commitLayout, createLayoutState, focusWindow,
+  applyWinMeta, clampScroll, commitLayout, createLayoutState, focusWindow, getAllWindows,
   getEffectiveCols, getFocusedWinId, getLatestLayout, getOrderedWindows, getTile, getVisibleWinIds,
   recordFramePts, resetLayout, resolveLayoutForFrame, scrollColumns,
-  scrollToWindow, setColumnMode,
+  scrollToWindow, setActiveWorkspace, setColumnMode,
 } from './core/layout.ts';
 import {
-  BASELINE_PROFILE, decodeVideoPacket, formatBytes, parseLaunchFragment, parseServerMessage,
+  BASELINE_PROFILE, decodeVideoPacket, DEFAULT_WORKSPACE, formatBytes, isValidWorkspace,
+  MAX_WORKSPACE, MIN_WORKSPACE, parseLaunchFragment, parseServerMessage,
   WS_CLOSE_AUTH_FAILED, WS_CLOSE_MAX_CLIENTS,
   type AppListMsg, type ControlMessage, type LayoutTile,
 } from './core/proto.ts';
@@ -24,6 +19,10 @@ import {
   sessionOnOpen, sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionRoll,
   sessionSyncCodec, sessionTick,
 } from './core/session.ts';
+import {
+  buildWsCleanHash, buildWsLaunchUrl, computeVisibleWorkspaceIds, countPeerViewers,
+  countWindowsInWs, isTileEvicted, pickNextFreeWorkspace, resolveClientIdWithBroadcast,
+} from './core/workspace.ts';
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
@@ -36,42 +35,49 @@ import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './pl
 
 const L = location, now = Date.now, fs = () => D.fullscreenElement;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => D.getElementById(id) as T;
-const [st, ss, wtEl, wtnEl, wtdEl, tabsEl, actEl, wsEl, trEl, plEl, evEl, ntEl, emEl, mb, imeEl, drEl, swEl, mdEl, limEl, au, fm, at, ae] =
-  's t wt wtn wtd tabs act w tr pl ev nt em m i dr sw md lim a f k e'.split(' ').map($) as any;
+const [st, ss, wsBarEl, tabsEl, actEl, wsEl, trEl, plEl, ntEl, emEl, mb, imeEl, drEl, swEl, mdEl, limEl, au, fm, at, ae] =
+  's t wsbar tabs act w tr pl nt em m i dr sw md lim a f k e'.split(' ').map($) as any;
 
 const sess = createSession(), lay = createLayoutState();
 const colsMap = new Map<number, HTMLDivElement>();
+const evMap = new Map<number, HTMLDivElement>();
 const tabMap = new Map<number, HTMLDivElement>();
 
-const cid = getOrCreateClientId(undefined, W);
 const initFrag = parseLaunchFragment(L.hash);
 const forceMse = /(?:^|[?#&])mse=1(?:$|[&#])/.test(L.search + L.hash);
 const hashMse = /(?:^|[#&])mse=1(?:$|[&#])/.test(L.hash);
-const fanout = createFanoutState(initFrag.win);
+let cid = '', requestedWs = typeof initFrag.ws === 'number' ? initFrag.ws : 0;
+let myWs = requestedWs >= MIN_WORKSPACE ? requestedWs : DEFAULT_WORKSPACE;
+lay._wsFilter = myWs;
+
 let ws: WebSocket | null = null, tok = initFrag.token || '', profs: string[] = [], mode = '';
 let dec: DecoderPool | null = null;
-let vpTm: any = 0, ntTm: any = 0, awaitTm: any = 0, lastVpKey = '', prevEff = 1, lastWheelAt = 0;
+let vpTm: any = 0, ntTm: any = 0, evTm: any = 0, lastVpKey = '', lastWsBarKey = '', prevEff = 1, lastWheelAt = 0;
+const lastSentVis = new Set<number>(), evictedSet = new Set<number>();
 let appList: AppListMsg | null = null, appReq = false, launchPend = false;
 let launchMsg = '', launchOk: boolean | null = null;
+let moveWinId: number | null = null;
 const launching = new Map<string, any>();
 
-if (initFrag.token || /(?:^|[#&])token=/.test(L.hash)) {
+if (initFrag.token || /(?:^|[#&])(token|win)=/.test(L.hash)) {
   history.replaceState(null, '', L.pathname + L.search + initFrag.cleanHash);
 }
 
 const vp = () => ({ w: wsEl.clientWidth, h: wsEl.clientHeight });
 const send = (m?: ControlMessage | null) => { if (m && ws?.readyState === 1) ws.send(JSON.stringify(m)); };
-const wc = (winId: number, op: 'focus' | 'close', x?: object) => send({ t: 'win_ctrl', winId, op, ...x } as ControlMessage);
+const wc = (winId: number, op: 'focus' | 'close' | 'move_ws', x?: object) =>
+  send({ t: 'win_ctrl', winId, op, ...x } as ControlMessage);
 const isOk = () => sess._state === 'connected';
-const hasVp = () => sessionHasFeature(sess, 'viewport') || sessionHasFeature(sess, 'active-set') || sessionHasFeature(sess, 'fanout');
+const hasVp = () =>
+  sessionHasFeature(sess, 'viewport') || sessionHasFeature(sess, 'active-set') ||
+  sessionHasFeature(sess, 'fanout') || sessionHasFeature(sess, 'workspaces');
 const hasLauncher = () => sessionHasFeature(sess, 'launcher') || appList != null;
-const activeWinId = () => (fanout.mode === 'window' ? getFanoutActiveWinId(fanout) : getFocusedWinId(lay));
+const tileWs = (t: Pick<LayoutTile, 'ws'>) => (isValidWorkspace(t.ws) ? t.ws : DEFAULT_WORKSPACE);
 const draw = (t: LayoutTile, r = colsMap.get(t.winId)) =>
   r && t.streamId > 0 && t.w > 0 && t.h > 0 && renderTile(t.streamId, t, r.firstChild as HTMLCanvasElement);
 
 const syncUrlHash = () => {
-  const win = fanout.mode === 'window' ? (fanout.pinnedWinId ?? fanout.launchTarget) : null;
-  const h = buildCleanHash(win, hashMse);
+  const h = buildWsCleanHash(myWs, hashMse);
   if (L.hash !== h) history.replaceState(null, '', L.pathname + L.search + h);
 };
 
@@ -79,27 +85,38 @@ const hud = () => {
   const s = sess._state, ok = isOk();
   sessionRoll(sess, now());
   st.style.color = ok ? '#2c5' : s === 'error' ? '#f55' : '#fa0';
-  tx(st, ok ? (fanout.mode === 'window' ? '●' : (sess._emitter || 'OK')) : sess._err || s);
+  tx(st, ok ? (sess._emitter || 'OK') : sess._err || s);
   const info = ok ? `${mode} ${sess._fps}fps ${sess._lat / 1e3 | 0}ms ${sess._rtt}ms ${sess._profile}` : mode;
   tx(ss, info);
   st.title = ok ? `${sess._emitter || 'OK'} · ${info}` : (sess._err || s);
 };
 
-// Dynamic viewport reporting (debounced + deduplicated, includes mode)
+// Dynamic viewport reporting (always includes visible[] including [] on empty WS + ws: myWs)
 const flushVp = () => {
   vpTm = 0;
   if (!isOk() || !hasVp()) return;
   const v = vp();
   if (v.w < 1 || v.h < 1) return;
   const dpr = W.devicePixelRatio || 1;
-  const isWin = fanout.mode === 'window';
-  const cols: 1 | 2 = isWin ? 1 : getEffectiveCols(lay, v);
-  const visible = isWin ? getFanoutVisibleWinIds(fanout) : getVisibleWinIds(lay, v);
-  const m = fanout.mode;
-  const key = `${m},${v.w},${v.h},${dpr},${cols},${visible.join('.')}`;
+  const cols: 1 | 2 = getEffectiveCols(lay, v);
+  const visible = getVisibleWinIds(lay, v);
+  const key = `${myWs},${v.w},${v.h},${dpr},${cols},${visible.join('.')}`;
   if (key === lastVpKey) return;
   lastVpKey = key;
-  send({ t: 'viewport', w: v.w, h: v.h, dpr, cols, visible, mode: m });
+  lastSentVis.clear();
+  for (const id of visible) lastSentVis.add(id);
+  send({ t: 'viewport', w: v.w, h: v.h, dpr, cols, visible, mode: 'workspace', ws: myWs });
+  clearTimeout(evTm);
+  if (visible.some((id) => isTileEvicted(getTile(lay, id)))) {
+    evTm = setTimeout(() => {
+      evTm = 0;
+      let ch = false;
+      for (const id of lastSentVis) {
+        if (isTileEvicted(getTile(lay, id)) && !evictedSet.has(id)) evictedSet.add(id), ch = true;
+      }
+      if (ch) syncLockUi();
+    }, 250);
+  }
 };
 const schedVp = (ms: number) => { clearTimeout(vpTm); vpTm = setTimeout(flushVp, ms); };
 
@@ -113,14 +130,14 @@ const notify = (msg: string, kind: '' | 'ok' | 'er' = '', ms = 2500) => {
   if (ms > 0) ntTm = setTimeout(() => { ntEl.hidden = true; }, ms);
 };
 
-const popOutWin = (win: 'auto' | number) => {
-  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, win, forceMse);
+const openWsPopup = (targetWs: 'auto' | number) => {
+  const url = buildWsLaunchUrl(L.origin, L.pathname, tok, targetWs, forceMse);
   const w = W.open(url, '_blank', 'popup,width=1280,height=800');
-  if (!w) notify('Popup blocked — allow popups or copy Auto-Window URL', 'er', 3500);
+  if (!w) notify('Popup blocked — allow popups or copy New-WS URL', 'er', 3500);
 };
 
-const copyAutoWinUrl = async () => {
-  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, 'auto', forceMse);
+const copyNewWsUrl = async () => {
+  const url = buildWsLaunchUrl(L.origin, L.pathname, tok, 'auto', forceMse);
   let copied = false;
   if (W.isSecureContext && nav.clipboard?.writeText) {
     try { await nav.clipboard.writeText(url); copied = true; } catch {}
@@ -131,12 +148,31 @@ const copyAutoWinUrl = async () => {
       D.body.append(ta); ta.select(); copied = D.execCommand('copy'); ta.remove();
     } catch {}
   }
-  if (copied) notify('Copied Auto-Window URL', 'ok');
-  else { try { prompt('Copy Auto-Window URL:', url); } catch {} notify('Copy URL from prompt', '', 3000); }
+  if (copied) notify('Copied New-WS URL', 'ok');
+  else { try { prompt('Copy New-WS URL:', url); } catch {} notify('Copy URL from prompt', '', 3000); }
   focusIme();
 };
 
-// Shared launcher panel for 0-window / win=auto pick state (#em) and '+' drawer overlay (#dr)
+const moveWinToWs = (winId: number, targetWs: number) => {
+  if (!isValidWorkspace(targetWs) || !lay._wins.has(winId)) return;
+  if (lay._wins.get(winId)!.ws === targetWs) return;
+  if (getFocusedWinId(lay) === winId) {
+    exitPointerLock();
+    blurIme(winId);
+    releaseAllKeys(winId);
+  }
+  wc(winId, 'move_ws', { ws: targetWs });
+  notify(`Moved to WS ${targetWs}`, 'ok', 1500);
+};
+
+const tearOffWin = (winId: number) => {
+  if (!lay._wins.has(winId)) return;
+  const targetWs = pickNextFreeWorkspace(myWs, lay._wins.values(), lay._wsViewers);
+  moveWinToWs(winId, targetWs);
+  openWsPopup(targetWs);
+};
+
+// Shared launcher panel for empty workspace (#em) and '+' drawer overlay (#dr)
 const reqApps = () => {
   if (!isOk() || !hasLauncher()) return;
   appReq = true;
@@ -146,30 +182,28 @@ const reqApps = () => {
 
 const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
   const pnl = mk('div', 'pnl'), row = mk('div', 'row');
-  const titleEl = mk('b', '', isDrawer ? 'Launch App' : 'Aquicast');
+  const titleEl = mk('b', '', isDrawer ? `Launch App (WS ${myWs})` : `Workspace ${myWs}`);
   row.append(titleEl);
-  const bHub = !isDrawer ? btn(row, 'Switch to Hub', () => switchToHub()) : null;
-  if (bHub) bHub.hidden = true;
   const bRef = btn(row, 'Refresh', () => { launchMsg = ''; launchOk = null; reqApps(); });
   if (isDrawer) btn(row, '×', () => closeDrawer());
 
-  const hubRow = isDrawer ? mk('div', 'row') : null;
-  if (hubRow) {
-    btn(hubRow, '+Win', () => { closeDrawer(); popOutWin('auto'); });
-    btn(hubRow, 'Copy Auto-Window URL', () => { void copyAutoWinUrl(); });
+  const actRow = isDrawer ? mk('div', 'row') : null;
+  if (actRow) {
+    btn(actRow, '+WS', () => { closeDrawer(); openWsPopup('auto'); });
+    btn(actRow, 'Copy New-WS URL', () => { void copyNewWsUrl(); });
   }
-
-  const pickSec = !isDrawer ? mk('div', 'list') : null;
-  const pickLbl = !isDrawer ? mk('div', 'sub', 'Open Windows') : null;
-  const launchLbl = !isDrawer ? mk('div', 'sub', 'Launch App') : null;
-  if (pickSec) pickSec.style.maxHeight = '140px';
 
   const inp = mk('input', 'inp'); inp.type = 'search'; inp.placeholder = 'Filter apps…';
   const msgEl = mk('p', 'msg'), listEl = mk('div', 'list'), stEl = mk('div', 'st');
+
+  const moveLbl = !isDrawer ? mk('div', 'sub', 'Move window here') : null;
+  const moveSec = !isDrawer ? mk('div', 'list') : null;
+  if (moveSec) moveSec.style.maxHeight = '150px';
+
   pnl.append(row);
-  if (hubRow) pnl.append(hubRow);
-  if (pickLbl && pickSec && launchLbl) pnl.append(pickLbl, pickSec, launchLbl);
+  if (actRow) pnl.append(actRow);
   pnl.append(inp, msgEl, listEl, stEl);
+  if (moveLbl && moveSec) pnl.append(moveLbl, moveSec);
   root.append(pnl);
 
   const renderList = () => {
@@ -185,12 +219,7 @@ const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
         if (launching.has(k)) return;
         launching.set(k, setTimeout(() => { launching.delete(k); syncLaunchers(); }, 4000));
         launchPend = true; launchOk = null; launchMsg = `Launching ${a.name || a.appKey}…`;
-        if (fanout.mode === 'window') {
-          fanoutMarkAwaitLaunch(fanout, true);
-          clearTimeout(awaitTm);
-          awaitTm = setTimeout(() => fanoutMarkAwaitLaunch(fanout, false), 30000);
-        }
-        send({ t: 'app_launch', instId: a.instId, appKey: a.appKey });
+        send({ t: 'app_launch', instId: a.instId, appKey: a.appKey, ws: myWs });
         syncLaunchers();
       };
       listEl.append(b);
@@ -199,29 +228,9 @@ const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
   on(inp, 'input', renderList);
 
   const update = () => {
-    const ok = isOk(), feat = hasLauncher(), isPick = !isDrawer && fanout.mode === 'window' && fanout.status === 'pick';
-    const pre = isDrawer || isPick ? '' : 'Connected (0 windows) — ';
+    const ok = isOk(), feat = hasLauncher();
     const hasApps = ok && feat && appList?.enabled === true && (appList.apps.length > 0);
-    tx(titleEl, isDrawer ? 'Launch App' : isPick ? 'Pick Window' : 'Aquicast');
-    if (bHub) bHub.hidden = !isPick;
-    if (hubRow) hubRow.hidden = fanout.mode === 'window';
-
-    if (pickSec && pickLbl && launchLbl) {
-      const wins = isPick ? getOrderedWindows(lay) : [];
-      const showPickWins = isPick && wins.length > 0;
-      pickLbl.hidden = pickSec.hidden = !showPickWins;
-      launchLbl.hidden = !isPick;
-      if (showPickWins) {
-        tx(pickSec, '');
-        for (const f of wins) {
-          const b = mk('button', 'app');
-          b.append(mk('span', '', f.title || f.appId || '#' + f.winId));
-          if (f.claimed) b.append(mk('span', 'tag inuse', 'in use'));
-          b.onclick = () => pinAndFocus(f.winId);
-          pickSec.append(b);
-        }
-      }
-    }
+    tx(titleEl, isDrawer ? `Launch App (WS ${myWs})` : `Workspace ${myWs}`);
 
     bRef.hidden = !(ok && feat);
     inp.hidden = listEl.hidden = !hasApps;
@@ -229,40 +238,43 @@ const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
 
     if (!ok) tx(msgEl, 'Not connected.');
     else if (!feat || (appList && !appList.enabled)) {
-      tx(msgEl, (isDrawer || isPick ? 'LAN Remote Launch is disabled — enable it' : pre + 'Open a Linux app on Oronix, or enable LAN Remote Launch') + ' in Oronix Settings → Aquicast.');
-    } else if (!appList) tx(msgEl, (appReq ? '' : pre) + 'Loading apps…');
+      tx(msgEl, (isDrawer ? 'LAN Remote Launch is disabled — enable it' : `Workspace ${myWs} is empty — open an app or enable LAN Remote Launch`) + ' in Oronix Settings → Aquicast.');
+    } else if (!appList) tx(msgEl, 'Loading apps…');
     else if (!appList.apps.length) {
-      tx(msgEl, (isDrawer || isPick ? 'No launchable apps found — s' : pre + 'S') + 'tart a Linux instance or open an app on Oronix.');
+      tx(msgEl, 'No launchable apps found — start a Linux instance or open an app on Oronix.');
     } else renderList();
 
     tx(stEl, launchMsg || (appList && !appList.enabled && appList.reason ? appList.reason : ''));
     tog(stEl, 'ok', launchOk === true);
     tog(stEl, 'er', launchOk === false);
+
+    if (moveLbl && moveSec) {
+      const others = getAllWindows(lay).filter((w) => w.ws !== myWs);
+      moveLbl.hidden = moveSec.hidden = !others.length;
+      if (others.length) {
+        tx(moveSec, '');
+        for (const f of others) {
+          const b = mk('button', 'app');
+          b.append(mk('span', '', `[WS ${f.ws}] ${f.title || f.appId || '#' + f.winId}`), mk('span', 'tag', 'Move'));
+          b.onclick = () => moveWinToWs(f.winId, myWs);
+          moveSec.append(b);
+        }
+      }
+    }
   };
 
   return { _el: pnl, _upd: update, _foc: () => { if (!inp.hidden) inp.focus(); }, _clr: () => { inp.value = ''; } };
 };
 
 const emPanel = createLauncherPanel(emEl, false);
-const emClosedBox = mk('div', 'pnl');
-{
-  const row = mk('div', 'row'), acts = mk('div', 'row');
-  row.append(mk('b', '', 'Window closed'));
-  btn(acts, 'Pick another window', () => openSwitch());
-  btn(acts, 'Launch App', () => openDrawer());
-  btn(acts, 'Close tab', () => { W.close(); notify('Close this browser tab if still open', '', 3000); });
-  emClosedBox.append(row, mk('p', 'msg', 'The pinned window has closed. Pick another window, launch a new app, or close this tab.'), acts);
-  emClosedBox.hidden = true;
-}
-emEl.append(emClosedBox);
 const drPanel = createLauncherPanel(drEl, true);
-const syncLaunchers = () => { if (!emEl.hidden && !emPanel._el.hidden) emPanel._upd(); if (!drEl.hidden) drPanel._upd(); };
+const syncLaunchers = () => { if (!emEl.hidden) emPanel._upd(); if (!drEl.hidden) drPanel._upd(); };
 
 const winCv = (id: number | null) => (id != null ? colsMap.get(id)?.firstChild as HTMLCanvasElement | null : null);
-const visKey = (v = vp()) => (fanout.mode === 'window' ? getFanoutVisibleWinIds(fanout) : getVisibleWinIds(lay, v)).join(',');
+const visKey = (v = vp()) => getVisibleWinIds(lay, v).join(',');
 const syncLockUi = () => {
   syncPointerLock(lay);
-  const fid = activeWinId(), ff = fid != null ? lay._wins.get(fid) : undefined;
+  const fid = getFocusedWinId(lay), ff = fid != null ? lay._wins.get(fid) : undefined;
   const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0 && typeof winCv(fid)?.requestPointerLock === 'function';
   const isLocked = fid != null && getLockedWinId() === fid;
   bLock.hidden = !want;
@@ -274,7 +286,10 @@ const syncLockUi = () => {
   }
   const blk = isInputBlocked();
   plEl.hidden = !(want && !isLocked && !isPointerLockDenied(fid!) && !blk);
-  evEl.hidden = !(isOk() && fanout.mode === 'window' && fanout.status === 'active' && fanout.evicted && fid != null && !blk);
+  const visSet = new Set(getVisibleWinIds(lay, vp()));
+  evMap.forEach((ev, id) => {
+    ev.hidden = !(isOk() && !blk && visSet.has(id) && evictedSet.has(id) && isTileEvicted(getTile(lay, id)));
+  });
 };
 
 const hideLimit = () => { limEl.hidden = true; };
@@ -292,37 +307,46 @@ const showLimit = () => {
   bRetry.focus();
 };
 
-const hideSwitch = () => { swEl.hidden = true; tog(bSwitch, 'on', false); };
-const closeSwitch = () => { hideSwitch(); syncLockUi(); if (activeWinId() != null) focusIme(); };
-const renderSwitch = () => {
+const hideSwitch = () => { swEl.hidden = true; moveWinId = null; };
+const closeSwitch = () => { hideSwitch(); syncLockUi(); if (getFocusedWinId(lay) != null) focusIme(); };
+const renderMoveWs = () => {
+  if (moveWinId == null || !lay._wins.has(moveWinId)) { hideSwitch(); return; }
+  const id = moveWinId, wf = lay._wins.get(id)!;
   tx(swEl, '');
-  const pnl = mk('div', 'pnl'), row = mk('div', 'row'), acts = mk('div', 'row'), list = mk('div', 'list');
-  row.append(mk('b', '', 'Switch Window'));
+  const pnl = mk('div', 'pnl'), row = mk('div', 'row'), grid = mk('div', 'wsg'), acts = mk('div', 'row');
+  row.append(mk('b', '', `Move "${wf.title || wf.appId || '#' + id}" to Workspace`));
   btn(row, '×', closeSwitch);
-  btn(acts, 'Switch to Hub', () => { hideSwitch(); switchToHub(); });
-  btn(acts, 'Launch App', () => { hideSwitch(); openDrawer(); });
-  const wins = getOrderedWindows(lay);
-  if (!wins.length) list.append(mk('p', 'msg', 'No open windows.'));
-  else for (const f of wins) {
-    const b = mk('button', 'app');
-    b.append(mk('span', '', f.title || f.appId || '#' + f.winId));
-    if (f.winId === fanout.pinnedWinId && fanout.status === 'active') b.append(mk('span', 'tag cur', 'current'));
-    else if (f.claimed) b.append(mk('span', 'tag inuse', 'in use'));
-    b.onclick = () => { hideSwitch(); pinAndFocus(f.winId); };
-    list.append(b);
+  for (let k = MIN_WORKSPACE; k <= MAX_WORKSPACE; k++) {
+    const cnt = countWindowsInWs(k, lay._wins.values());
+    const peers = countPeerViewers(k, myWs, lay._wsViewers);
+    const isCur = k === wf.ws;
+    const b = mk('button');
+    b.type = 'button';
+    b.disabled = isCur;
+    tog(b, 'cur', isCur);
+    tog(b, 'peer', peers > 0);
+    b.title = `Workspace ${k} · ${cnt} window(s)` + (peers > 0 ? ' · open in another window' : '');
+    b.append(mk('span', '', `WS ${k}`));
+    if (isCur) b.append(mk('span', 'tag cur', `${cnt}`));
+    else if (cnt > 0) b.append(mk('span', 'tag', `${cnt}`));
+    b.onclick = () => { hideSwitch(); moveWinToWs(id, k); focusIme(); };
+    grid.append(b);
   }
-  pnl.append(row, acts, list);
+  btn(acts, 'Pop out to new WS ↗', () => { hideSwitch(); tearOffWin(id); focusIme(); });
+  pnl.append(row, grid, acts);
   swEl.append(pnl);
 };
-const openSwitch = () => {
+const openMoveWs = (winId: number) => {
+  if (!lay._wins.has(winId)) return;
   closeModal(false); hideDrawer();
-  swEl.hidden = false; tog(bSwitch, 'on', true);
+  moveWinId = winId;
+  swEl.hidden = false;
   pauseInput(); syncLockUi();
-  renderSwitch();
+  renderMoveWs();
 };
 
 const hideDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); };
-const closeDrawer = () => { hideDrawer(); syncLockUi(); if (activeWinId() != null) focusIme(); };
+const closeDrawer = () => { hideDrawer(); syncLockUi(); if (getFocusedWinId(lay) != null) focusIme(); };
 const openDrawer = () => {
   closeModal(false); hideSwitch();
   drEl.hidden = false; tog(bApp, 'on', true);
@@ -335,136 +359,154 @@ const showAuth = (err?: unknown) => {
   closeModal(false); hideDrawer(); hideSwitch(); hideLimit(); pauseInput(); syncLockUi(); at.focus();
 };
 
-const syncView = () => {
-  const isWin = fanout.mode === 'window';
-  const v = vp(), eff = isWin ? 1 : getEffectiveCols(lay, v);
-  prevEff = eff;
-  if (!isWin) clampScroll(lay, v);
-
-  tabsEl.hidden = isWin;
-  wtEl.hidden = !isWin;
-  ss.hidden = isWin;
-  bCols.hidden = isWin;
-  bApp.hidden = isWin;
-  bNewWin.hidden = isWin;
-  bFull.hidden = isWin;
-  bKey.hidden = isWin;
-  bSwitch.hidden = !isWin;
-  bCloseWin.hidden = !isWin;
-
-  const aw = isWin ? getFanoutActiveWinId(fanout) : null;
-  const fid = isWin ? aw : getFocusedWinId(lay);
-
-  if (isWin) {
-    tog(trEl, 'c2', false);
-    trEl.style.transform = '';
-    colsMap.forEach((el, id) => { el.hidden = id !== aw; tog(el, 'f', id === aw); });
-    const af = aw != null ? lay._wins.get(aw) : undefined;
-    const title = af ? (af.title || af.appId || '#' + aw)
-      : fanout.status === 'closed' ? 'Window closed'
-      : fanout.status === 'pick' ? 'Pick window'
-      : 'Aquicast';
-    tx(wtnEl, title);
-    D.title = af ? `${title} · Aquicast` : 'Aquicast';
-    const mp = getModalParentTitle(fanout, lay._wins);
-    wtdEl.hidden = !mp;
-    if (mp) tx(wtdEl, `Dialog for ${mp}`);
-    bCloseWin.disabled = aw == null;
-
-    const showPick = isOk() && fanout.status === 'pick';
-    const showClosed = isOk() && fanout.status === 'closed';
-    emEl.hidden = !(showPick || showClosed);
-    emPanel._el.hidden = !showPick;
-    emClosedBox.hidden = !showClosed;
-    if (showPick) { blurIme(); emPanel._upd(); }
-    if (showClosed) blurIme();
-    if (!swEl.hidden) renderSwitch();
-  } else {
-    D.title = 'Aquicast';
-    const visSet = new Set(getVisibleWinIds(lay, v));
-    tog(trEl, 'c2', eff === 2);
-    trEl.style.transform = `translateX(-${lay._scrollIdx * (100 / eff)}%)`;
-    colsMap.forEach((el, id) => { el.hidden = false; tog(el, 'f', id === fid); });
-    tog(bCols, 'on', lay._cols === 2);
-
-    // Sync top-bar window tab pills in column order
-    tabMap.forEach((el, id) => { if (!lay._wins.has(id)) el.remove(), tabMap.delete(id); });
-    for (const f of getOrderedWindows(lay)) {
-      let p = tabMap.get(f.winId);
-      if (!p) {
-        p = mk('div', 'tab'); (p as any)._id = f.winId;
-        p.innerHTML = '<span></span><a class="pop" title="Pop out window">↗</a><a title="Close">×</a>';
-        tabsEl.append(p); tabMap.set(f.winId, p);
-      }
-      tx(p.firstChild!, f.title || f.appId || '#' + f.winId);
-      tog(p, 'f', f.winId === fid);
-      tog(p, 'v', f.winId !== fid && visSet.has(f.winId));
-    }
-    if (fid != null) { try { tabMap.get(fid)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {} }
-
-    // 0-window empty state (never leave #w solid black when connected with 0 windows)
-    const showEmpty = isOk() && !lay._wins.size;
-    emEl.hidden = !showEmpty;
-    emPanel._el.hidden = !showEmpty;
-    emClosedBox.hidden = true;
-    if (showEmpty) { blurIme(); emPanel._upd(); }
-  }
-  syncLockUi();
-};
-
-const applyFanoutSwitch = (fRes: FanoutLayoutResult, updateHash = false) => {
-  clearTimeout(awaitTm);
-  const prevFid = getFocusedWinId(lay);
-  if (fRes.activeWinId != null) {
-    if (prevFid != null && prevFid !== fRes.activeWinId) { blurIme(prevFid); releaseAllKeys(prevFid); }
-    focusWindow(lay, fRes.activeWinId, vp());
-    const t = getTile(lay, fRes.activeWinId);
-    if (t) draw(t);
-  } else {
-    blurIme(); releaseAllKeys();
-    lay._focusedId = null;
-  }
-  if (updateHash) syncUrlHash();
-  syncView();
-  if (fRes.focusWinId != null) wc(fRes.focusWinId, 'focus', { focused: true });
-  clearTimeout(vpTm); flushVp();
-  if (fRes.activeWinId != null) focusIme();
-  else if ((fanout.status === 'pick' || fanout.status === 'closed') && isOk() && hasLauncher() && !appReq) reqApps();
-};
-const pinAndFocus = (winId: number) => applyFanoutSwitch(fanoutPinWindow(fanout, winId, lay), true);
-const switchToHub = () => {
-  clearTimeout(awaitTm);
-  fanoutSetWorkspace(fanout);
-  syncUrlHash();
-  const v = vp(), fid = getFocusedWinId(lay);
-  if (fid != null) focusWindow(lay, fid, v);
-  for (const t of getLatestLayout(lay)?.tiles ?? []) draw(t);
-  syncView();
-  clearTimeout(vpTm); flushVp();
-  if (lay._wins.size) focusIme();
-};
-
-const resumeEvicted = () => {
-  const id = getFanoutActiveWinId(fanout);
-  if (id == null) return;
+const resumeEvicted = (winId: number) => {
+  if (!lay._wins.has(winId)) return;
   (D.activeElement as HTMLElement | null)?.blur?.();
-  wc(id, 'focus', { focused: true });
+  evictedSet.delete(winId);
+  focusWindow(lay, winId, vp());
+  syncView();
+  wc(winId, 'focus', { focused: true });
   lastVpKey = '';
+  clearTimeout(vpTm);
   flushVp();
   focusIme();
 };
-on(evEl, 'pointerdown', (e: Event) => { e.stopPropagation(); });
-on(evEl, 'pointerup', (e: Event) => { e.stopPropagation(); });
-on(evEl, 'click', (e: Event) => { pd(e); e.stopPropagation(); resumeEvicted(); });
+
+const syncColumnsDom = () => {
+  const ord = getOrderedWindows(lay);
+  const activeSet = new Set(ord.map((f) => f.winId));
+  colsMap.forEach((r, id) => {
+    if (!activeSet.has(id)) {
+      if (r.classList.contains('drop')) clearDropState(false);
+      r.remove();
+      colsMap.delete(id);
+      evMap.delete(id);
+    }
+  });
+  for (let i = 0; i < ord.length; i++) {
+    const id = ord[i].winId;
+    let r = colsMap.get(id);
+    if (!r) {
+      r = mk('div', 'c'); (r as any)._id = id;
+      const cv = mk('canvas');
+      const ev = mk('div', 'ev');
+      ev.hidden = true;
+      const b = mk('button', '', 'Slot limit (4/4) · Click to resume');
+      b.type = 'button';
+      ev.append(b);
+      on(ev, 'pointerdown', (e: Event) => { e.stopPropagation(); });
+      on(ev, 'pointerup', (e: Event) => { e.stopPropagation(); });
+      on(ev, 'click', (e: Event) => { pd(e); e.stopPropagation(); resumeEvicted(id); });
+      r.append(cv, ev);
+      colsMap.set(id, r);
+      evMap.set(id, ev);
+    }
+    if (trEl.children[i] !== r) trEl.insertBefore(r, trEl.children[i] ?? null);
+  }
+};
+
+const syncWsBar = () => {
+  const wsIds = computeVisibleWorkspaceIds(myWs, lay._wins.values(), lay._wsViewers);
+  const sig = wsIds.map((k) =>
+    `${k}:${k === myWs ? 1 : 0}:${countWindowsInWs(k, lay._wins.values())}:${countPeerViewers(k, myWs, lay._wsViewers) > 0 ? 1 : 0}`,
+  ).join('|');
+  if (sig === lastWsBarKey) return;
+  lastWsBarKey = sig;
+  tx(wsBarEl, '');
+  for (const k of wsIds) {
+    const cnt = countWindowsInWs(k, lay._wins.values());
+    const peers = countPeerViewers(k, myWs, lay._wsViewers);
+    const b = mk('button', 'ws', '' + k);
+    b.type = 'button';
+    tog(b, 'cur', k === myWs);
+    tog(b, 'occ', cnt > 0);
+    tog(b, 'peer', peers > 0);
+    b.title = `Workspace ${k} · ${cnt} window(s)` + (peers > 0 ? ' · open in another window' : '');
+    b.onclick = () => { b.blur(); switchWorkspace(k); };
+    wsBarEl.append(b);
+  }
+  const bAdd = mk('button', 'ws add', '+WS');
+  bAdd.type = 'button';
+  bAdd.title = 'Open new workspace window';
+  bAdd.onclick = () => { bAdd.blur(); openWsPopup('auto'); focusIme(); };
+  wsBarEl.append(bAdd);
+};
+
+const syncView = () => {
+  const v = vp(), eff = getEffectiveCols(lay, v);
+  prevEff = eff;
+  clampScroll(lay, v);
+  syncWsBar();
+
+  const ord = getOrderedWindows(lay);
+  const fid = getFocusedWinId(lay);
+  const ff = fid != null ? lay._wins.get(fid) : undefined;
+  D.title = ff ? `[WS ${myWs}] ${ff.title || ff.appId || '#' + fid} · Aquicast` : `[WS ${myWs}] Aquicast`;
+
+  const visSet = new Set(getVisibleWinIds(lay, v));
+  tog(trEl, 'c2', eff === 2);
+  trEl.style.transform = `translateX(-${lay._scrollIdx * (100 / eff)}%)`;
+  colsMap.forEach((el, id) => { tog(el, 'f', id === fid); });
+  tog(bCols, 'on', lay._cols === 2);
+
+  // Sync top-bar window tab pills strictly for windows in myWs
+  const activeSet = new Set(ord.map((f) => f.winId));
+  tabMap.forEach((el, id) => { if (!activeSet.has(id)) el.remove(), tabMap.delete(id); });
+  for (let i = 0; i < ord.length; i++) {
+    const f = ord[i];
+    let p = tabMap.get(f.winId);
+    if (!p) {
+      p = mk('div', 'tab'); (p as any)._id = f.winId;
+      p.innerHTML = '<span></span><a class="mv" title="Move to workspace">→</a><a class="pop" title="Pop out to new workspace">↗</a><a class="cls" title="Close">×</a>';
+      tabMap.set(f.winId, p);
+    }
+    if (tabsEl.children[i] !== p) tabsEl.insertBefore(p, tabsEl.children[i] ?? null);
+    tx(p.firstChild!, f.title || f.appId || '#' + f.winId);
+    tog(p, 'f', f.winId === fid);
+    tog(p, 'v', f.winId !== fid && visSet.has(f.winId));
+  }
+  if (fid != null) { try { tabMap.get(fid)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {} }
+
+  // Empty workspace state (#em)
+  const showEmpty = isOk() && !ord.length;
+  emEl.hidden = !showEmpty;
+  if (showEmpty) { blurIme(); emPanel._upd(); }
+  if (!drEl.hidden) drPanel._upd();
+  if (!swEl.hidden) renderMoveWs();
+  syncLockUi();
+};
+
+const switchWorkspace = (targetWs: number, updateHash = true) => {
+  if (!isValidWorkspace(targetWs) || targetWs === myWs) return;
+  const prevFid = getFocusedWinId(lay);
+  exitPointerLock();
+  blurIme(prevFid);
+  releaseAllKeys(prevFid);
+  hideSwitch();
+  evictedSet.clear();
+  clearTimeout(evTm); evTm = 0;
+  myWs = targetWs;
+  requestedWs = targetWs;
+  setActiveWorkspace(lay, targetWs, vp());
+  if (updateHash) syncUrlHash();
+  syncColumnsDom();
+  const latest = getLatestLayout(lay);
+  if (latest) {
+    for (const t of latest.tiles) {
+      if (tileWs(t) === myWs) draw(t);
+    }
+  }
+  syncView();
+  const nextFid = getFocusedWinId(lay);
+  if (nextFid != null) wc(nextFid, 'focus', { focused: true });
+  clearTimeout(vpTm);
+  flushVp();
+  if (nextFid != null) focusIme();
+  else if (isOk() && hasLauncher() && !appReq) reqApps();
+};
 
 const focWin = (winId: number) => {
-  if (!lay._wins.has(winId)) return;
-  if (fanout.mode === 'window') {
-    wc(winId, 'focus', { focused: true });
-    if (fanout.evicted) { lastVpKey = ''; flushVp(); }
-    focusIme();
-    return;
-  }
+  if (!lay._wins.has(winId) || lay._wins.get(winId)!.ws !== myWs) return;
   const v = vp(), prevVis = visKey(v), prevFid = getFocusedWinId(lay);
   if (prevFid != null && prevFid !== winId) { blurIme(prevFid); releaseAllKeys(prevFid); }
   focusWindow(lay, winId, v);
@@ -475,7 +517,6 @@ const focWin = (winId: number) => {
 };
 
 const stepScroll = (dir: number): boolean | void => {
-  if (fanout.mode === 'window') return false;
   const t = now();
   if (t - lastWheelAt < 120) return;
   lastWheelAt = t;
@@ -495,8 +536,7 @@ const stepScroll = (dir: number): boolean | void => {
 };
 
 const stepFocus = (dir: number): boolean | void => {
-  if (fanout.mode === 'window') return false;
-  const ord = lay._order;
+  const ord = getOrderedWindows(lay).map((f) => f.winId);
   if (ord.length < 2) return;
   const fid = getFocusedWinId(lay), cur = fid != null ? ord.indexOf(fid) : 0;
   const nextId = ord[Math.max(0, Math.min(ord.length - 1, cur + dir))];
@@ -504,39 +544,55 @@ const stepFocus = (dir: number): boolean | void => {
 };
 
 const isInputBlocked = () => !au.hidden || !drEl.hidden || !swEl.hidden || !limEl.hidden || !emEl.hidden || isModalOpen();
-initInput(send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb, syncLockUi);
+initInput(
+  send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb, syncLockUi,
+  (targetWs) => switchWorkspace(targetWs),
+  (targetWs) => { const fid = getFocusedWinId(lay); if (fid != null) moveWinToWs(fid, targetWs); },
+);
 if (nav.maxTouchPoints) mb.hidden = false;
 
-// Top bar mousedown must not steal focus from #i; tab strip clicks focus/pop-out/close, wheel scrolls columns
+// Top bar mousedown must not steal focus from #i; tab strip clicks focus/move/pop-out/close, wheel scrolls columns
 on($('b'), 'mousedown', pd);
 on(tabsEl, 'click', (e: MouseEvent) => {
   const t = e.target as HTMLElement, p = t.closest<HTMLElement>('.tab');
   if (!p) return;
   const id: number = (p as any)._id;
-  if (t.classList.contains('pop')) e.stopPropagation(), popOutWin(id), focusIme();
-  else if (t.tagName === 'A') e.stopPropagation(), wc(id, 'close'), focusIme();
+  if (t.classList.contains('mv')) e.stopPropagation(), openMoveWs(id);
+  else if (t.classList.contains('pop')) e.stopPropagation(), tearOffWin(id), focusIme();
+  else if (t.classList.contains('cls') || t.tagName === 'A') e.stopPropagation(), wc(id, 'close'), focusIme();
   else focWin(id);
 });
+on(tabsEl, 'contextmenu', (e: MouseEvent) => {
+  const p = (e.target as HTMLElement).closest<HTMLElement>('.tab');
+  if (!p) return;
+  pd(e);
+  openMoveWs((p as any)._id);
+});
 on(tabsEl, 'wheel', (e: WheelEvent) => {
-  if (fanout.mode === 'window') return;
   pd(e);
   const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
   if (d) stepScroll(d > 0 ? 1 : -1);
 }, { passive: false });
 
-// Drawer & switch modal backdrop click & Escape key to close
+// Drawer & move-WS modal backdrop click, Escape key, and empty-WS Alt+Shift+1..9 switching
 on(drEl, 'click', (e: MouseEvent) => { if (e.target === drEl) closeDrawer(); });
 on(swEl, 'click', (e: MouseEvent) => { if (e.target === swEl) closeSwitch(); });
 on(W, 'keydown', (e: KeyboardEvent) => {
   if (!drEl.hidden && e.key === 'Escape') pd(e), closeDrawer();
   else if (!swEl.hidden && e.key === 'Escape') pd(e), closeSwitch();
+  else if (!emEl.hidden && au.hidden && drEl.hidden && swEl.hidden && limEl.hidden && !isModalOpen()) {
+    const dm = /^Digit([1-9])$/.exec(e.code);
+    if (dm && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      pd(e);
+      if (!e.repeat) switchWorkspace(+dm[1]);
+    }
+  }
 });
 
 const onFrame = (sid: number, f: FrameSource, ptsUs: number) => {
   uploadFrame(sid, f);
-  const aw = fanout.mode === 'window' ? getFanoutActiveWinId(fanout) : null;
   resolveLayoutForFrame(lay, sid, ptsUs)?.tiles.forEach((t) => {
-    if (t.streamId === sid && (fanout.mode !== 'window' || t.winId === aw)) draw(t);
+    if (t.streamId === sid && tileWs(t) === myWs) draw(t);
   });
 };
 const onKey = (sid: number, r: string) => send(sessionRequestKeyframe(sess, sid, r, now()));
@@ -560,8 +616,8 @@ const connect = () => {
       profiles: profs, maxStreams: 4, maxTexSize: 4096, maxFps: 60,
       vw: v.w, vh: v.h, dpr: W.devicePixelRatio || 1,
       clientId: cid,
-      mode: fanout.mode,
-      pinWinId: getFanoutPinHint(fanout),
+      mode: 'workspace',
+      ws: requestedWs,
     }, now()));
   };
   sock.onmessage = (ev) => {
@@ -571,8 +627,14 @@ const connect = () => {
       if (!msg) return;
       send(sessionOnControl(sess, msg, t0).reply);
       if (msg.t === 'server_hello' && isOk()) {
-        clrApps(); lastVpKey = '';
-        if (hasLauncher() && (!lay._wins.size || fanout.mode === 'window')) reqApps();
+        clrApps(); lastVpKey = ''; lastSentVis.clear(); evictedSet.clear(); clearTimeout(evTm); evTm = 0;
+        const assignedWs = sess._ws || (requestedWs >= MIN_WORKSPACE ? requestedWs : DEFAULT_WORKSPACE);
+        myWs = assignedWs;
+        requestedWs = assignedWs;
+        if (lay._wsFilter !== myWs) setActiveWorkspace(lay, myWs, vp());
+        syncUrlHash();
+        syncColumnsDom();
+        if (hasLauncher() && !getOrderedWindows(lay).length) reqApps();
         syncView();
         if (lay._wins.size) focusIme();
         schedVp(50);
@@ -582,55 +644,33 @@ const connect = () => {
           sessionSyncCodec(sess, msg.streams[0].codec);
           if (sess._profile !== prevP) hud();
         }
-        const v = vp(), prevN = lay._wins.size, prevVis = visKey(v), prevFid = activeWinId();
+        const v = vp(), prevN = getOrderedWindows(lay).length, prevVis = visKey(v), prevFid = getFocusedWinId(lay);
         const added = commitLayout(lay, msg, v);
-        const fRes = fanoutOnLayout(fanout, lay, msg, added);
-        if (fanout.mode === 'window') {
-          if (fRes.activeWinId != null) focusWindow(lay, fRes.activeWinId, v);
-          else lay._focusedId = null;
-        }
-        const nextFid = activeWinId();
+        const nextFid = getFocusedWinId(lay);
         if (prevFid != null && prevFid !== nextFid) { blurIme(prevFid); releaseAllKeys(prevFid); }
         dec!.sync(msg.streams);
-        colsMap.forEach((r, id) => { if (!lay._wins.has(id)) { if (r.classList.contains('drop')) clearDropState(false); r.remove(); colsMap.delete(id); } });
-        for (const id of lay._order) {
-          if (!colsMap.has(id)) {
-            const r = mk('div', 'c'); (r as any)._id = id;
-            r.append(mk('canvas'));
-            trEl.append(r); colsMap.set(id, r);
-          }
-        }
+        syncColumnsDom();
+        const curVisSet = new Set(getVisibleWinIds(lay, v));
+        evictedSet.clear();
         for (const t of msg.tiles) {
-          if (fanout.mode !== 'window' || t.winId === fRes.activeWinId) draw(t);
-        }
-        if (fanout.mode === 'window') {
-          if (fRes.focusWinId != null) wc(fRes.focusWinId, 'focus', { focused: true });
-          if (fRes.claimWinId != null) {
-            clearTimeout(awaitTm);
-            if (!drEl.hidden && launchPend) closeDrawer();
-            launchPend = false;
-            if (fanout.launchTarget !== 'auto') {
-              fanout.launchTarget = fRes.claimWinId;
-              syncUrlHash();
-            }
+          if (tileWs(t) === myWs) {
+            draw(t);
+            if (curVisSet.has(t.winId) && lastSentVis.has(t.winId) && isTileEvicted(t)) evictedSet.add(t.winId);
           }
-          if ((fanout.status === 'pick' || fanout.status === 'closed') && isOk() && hasLauncher() && !appReq) reqApps();
-        } else {
-          if (added.length) {
-            if (nextFid != null && !msg.tiles.find((t) => t.winId === nextFid)?.focused) wc(nextFid, 'focus', { focused: true });
-            if (!drEl.hidden && launchPend) closeDrawer();
-            launchPend = false;
-          }
-          if (!lay._wins.size && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         }
+        if ([...curVisSet].every((id) => !isTileEvicted(getTile(lay, id)))) { clearTimeout(evTm); evTm = 0; }
+        const curN = getOrderedWindows(lay).length;
+        const addedHere = added.filter((id) => (lay._wins.get(id)?.ws ?? DEFAULT_WORKSPACE) === myWs);
+        if (addedHere.length) {
+          if (nextFid != null && !msg.tiles.find((t) => t.winId === nextFid)?.focused) wc(nextFid, 'focus', { focused: true });
+          if (!drEl.hidden && launchPend) closeDrawer();
+          launchPend = false;
+        }
+        if (!curN && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         syncView();
-        if (fanout.mode === 'window') {
-          if (fRes.activeWinId != null && prevFid !== nextFid) focusIme();
-          if (fRes.viewportChanged || fRes.claimWinId != null) { clearTimeout(vpTm); flushVp(); }
-        } else {
-          if (lay._wins.size && (!prevN || prevFid !== nextFid)) focusIme();
-          if (visKey() !== prevVis || added.length || prevN !== lay._wins.size) schedVp(50);
-        }
+        if (curN && (!prevN || prevFid !== nextFid)) focusIme();
+        if (!lastVpKey) { clearTimeout(vpTm); flushVp(); }
+        else if (visKey() !== prevVis || addedHere.length || prevN !== curN) schedVp(50);
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
       } else if (msg.t === 'app_list') {
@@ -644,7 +684,7 @@ const connect = () => {
         const nm = appList?.apps.find((a) => a.instId === msg.instId && a.appKey === msg.appKey)?.name || msg.appKey;
         launchOk = msg.ok;
         launchMsg = msg.msg || (msg.ok ? `Launched ${nm}` : `Launch failed: ${nm}`);
-        if (!msg.ok) { launchPend = false; clearTimeout(awaitTm); fanoutMarkAwaitLaunch(fanout, false); }
+        if (!msg.ok) launchPend = false;
         syncLaunchers();
       } else if (msg.t === 'clipboard') {
         onRemoteClipboard(msg);
@@ -663,13 +703,14 @@ const connect = () => {
   sock.onclose = (ev) => {
     const prevFatal = sess._closeCode;
     const c = ev.code >= WS_CLOSE_AUTH_FAILED ? ev.code : (prevFatal >= WS_CLOSE_AUTH_FAILED ? prevFatal : ev.code);
-    ws = null; clearTimeout(vpTm); vpTm = 0; clearTimeout(awaitTm); awaitTm = 0; lastVpKey = '';
+    ws = null; clearTimeout(vpTm); vpTm = 0; clearTimeout(evTm); evTm = 0; lastVpKey = ''; lastWsBarKey = '';
+    lastSentVis.clear(); evictedSet.clear();
     launching.forEach((id) => clearTimeout(id)); launching.clear();
     clrApps(); resetUi();
     blurIme(); releaseAllKeys(); dec?.closeAll();
-    tx(trEl, ''); colsMap.clear(); tx(tabsEl, ''); tabMap.clear();
-    resetLayout(lay); fanoutOnDisconnect(fanout); emEl.hidden = true; evEl.hidden = true; hideSwitch(); closeDrawer();
-    sessionOnClose(sess, c, ev.reason); syncLockUi(); hud();
+    tx(trEl, ''); colsMap.clear(); evMap.clear(); tx(tabsEl, ''); tabMap.clear();
+    resetLayout(lay); emEl.hidden = true; hideSwitch(); closeDrawer();
+    sessionOnClose(sess, c, ev.reason); syncView(); hud();
     if (c === WS_CLOSE_AUTH_FAILED) showAuth('Auth');
     else if (c === WS_CLOSE_MAX_CLIENTS) showLimit();
     else if (c < WS_CLOSE_AUTH_FAILED) setTimeout(() => !ws && connect(), 2000);
@@ -681,11 +722,9 @@ const addB = (lb: string, fn: () => void, tip?: string) => {
   if (tip) b.title = tip;
   return b;
 };
-const bSwitch = addB('Switch', () => (swEl.hidden ? openSwitch() : closeSwitch()), 'Switch window or Hub');
-bSwitch.hidden = true;
 const bLock = addB('Lock', () => {
   if (getLockedWinId() > 0) exitPointerLock();
-  else { const fid = activeWinId(), cv = winCv(fid); if (fid != null && cv) requestWinPointerLock(cv, fid); }
+  else { const fid = getFocusedWinId(lay), cv = winCv(fid); if (fid != null && cv) requestWinPointerLock(cv, fid); }
 });
 bLock.hidden = true;
 const bCols = addB('1|2', () => {
@@ -695,7 +734,6 @@ const bCols = addB('1|2', () => {
   focusIme();
 }, 'Toggle 1 / 2 columns');
 const bApp = addB('+', () => (drEl.hidden ? openDrawer() : closeDrawer()), 'Apps');
-const bNewWin = addB('+Win', () => { popOutWin('auto'); focusIme(); }, 'Open independent auto-claim window');
 const bFull = addB('Full', () => {
   const p = fs() ? D.exitFullscreen?.() : D.body.requestFullscreen?.();
   if (p?.then) p.catch(noop).finally(() => focusIme());
@@ -726,12 +764,7 @@ const bIme = addB('IME', () => {
   tog(bIme, 'on', show);
   show ? focusIme(true) : isTouchInput() ? blurIme() : focusIme();
 });
-const bKey = addB('Key', showAuth);
-const bCloseWin = addB('×', () => {
-  const id = getFanoutActiveWinId(fanout);
-  if (id != null) wc(id, 'close'), focusIme();
-}, 'Close window');
-bCloseWin.hidden = true;
+addB('Key', showAuth);
 
 on(D, 'fullscreenchange', () => { setKeyboardLock(tog(bFull, 'on', !!fs())); focusIme(); });
 on(D, 'visibilitychange', () => {
@@ -743,12 +776,9 @@ on(D, 'visibilitychange', () => {
   syncLockUi();
 });
 const onResize = () => {
-  const v = vp();
-  if (fanout.mode !== 'window') {
-    const eff = getEffectiveCols(lay, v), fid = getFocusedWinId(lay);
-    if (eff !== prevEff && fid != null) scrollToWindow(lay, fid, v);
-    else clampScroll(lay, v);
-  }
+  const v = vp(), eff = getEffectiveCols(lay, v), fid = getFocusedWinId(lay);
+  if (eff !== prevEff && fid != null) scrollToWindow(lay, fid, v);
+  else clampScroll(lay, v);
   syncView();
   schedVp(200);
 };
@@ -756,20 +786,24 @@ on(W, 'resize', onResize);
 if (typeof ResizeObserver === 'function') new ResizeObserver(onResize).observe(wsEl);
 on(W, 'hashchange', () => {
   const f = parseLaunchFragment(L.hash);
-  if (f.token || /(?:^|[#&])token=/.test(L.hash)) {
+  if (f.token || /(?:^|[#&])(token|win)=/.test(L.hash)) {
     history.replaceState(null, '', L.pathname + L.search + f.cleanHash);
   }
   if (f.token) {
     tok = f.token;
-    if (f.win != null) Object.assign(fanout, createFanoutState(f.win));
-    else if (fanout.mode === 'window') fanoutSetWorkspace(fanout);
+    if (typeof f.ws === 'number') {
+      requestedWs = f.ws;
+      myWs = f.ws;
+      setActiveWorkspace(lay, f.ws, vp());
+      syncColumnsDom();
+    } else if (f.ws === 'auto') {
+      requestedWs = 0;
+    }
     syncView();
     connect();
     return;
   }
-  if (f.win === 'auto') applyFanoutSwitch(fanoutSetAuto(fanout, lay));
-  else if (typeof f.win === 'number') applyFanoutSwitch(fanoutPinWindow(fanout, f.win, lay));
-  else if (fanout.mode === 'window') switchToHub();
+  if (typeof f.ws === 'number') switchWorkspace(f.ws, false);
 });
 on(fm, 'submit', (e: Event) => { pd(e); tok = at.value.trim(); at.value = ''; connect(); });
 
@@ -783,7 +817,13 @@ setInterval(() => {
 
 (async () => {
   syncView();
-  const wcProfs = !forceMse && W.isSecureContext ? await detectProfiles() : null;
+  const [cidRes, wcProfs] = await Promise.all([
+    resolveClientIdWithBroadcast(undefined, W),
+    !forceMse && W.isSecureContext ? detectProfiles() : Promise.resolve(null),
+  ]);
+  cid = cidRes.cid;
+  on(W, 'pagehide', () => cidRes.close());
+  if (cidRes.wasDuplicate) requestedWs = 0;
   if (wcProfs) mode = 'WC', profs = wcProfs, dec = new WebCodecsDecoderPool(onFrame, onKey, onQ);
   else mode = 'MSE', profs = [BASELINE_PROFILE], dec = new MseDecoderPool(onFrame, onKey, onQ, removeStreamTex);
   hud(); connect();

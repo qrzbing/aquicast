@@ -1,10 +1,10 @@
 {
   "name": "aquicast-web",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "./build.sh",
-    "test": "node --test test/core.test.ts test/ime.test.ts test/drop_clip.test.ts test/fanout.test.ts"
+    "test": "node --test test/core.test.ts test/ime.test.ts test/drop_clip.test.ts test/workspace.test.ts"
   }
 }

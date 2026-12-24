@@ -222,9 +222,9 @@ For every decoded `VideoFrame` from stream `S` with texture size `(texW, texH)`:
 
 ---
 
-## 5. v1.1 / v1.2 Backward-Compatible Extensions
+## 5. v1.1 / v1.2 / v1.3 Backward-Compatible Extensions
 
-Aquicast v1.1 and v1.2 preserve `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, browser Pointer Lock relative mouse capture, browser-to-Linux file drag-and-drop, bidirectional image clipboard, and 1-to-N multi-window fan-out. Unknown JSON fields and optional capabilities remain safely ignorable by older v1 peers.
+Aquicast v1.1, v1.2, and v1.3 preserve `"v": 1` and the **24-byte binary video header unchanged**, adding optional capability-negotiated extensions for horizontal scrolling column workspaces (Niri-style), dynamic viewport sizing, Mode 3 offscreen culling, an allowlisted remote app launcher, browser Pointer Lock relative mouse capture, browser-to-Linux file drag-and-drop, bidirectional image clipboard, 1-to-N multi-window fan-out, and unified Hyprland-style multi-workspace sessions. Unknown JSON fields and optional capabilities remain safely ignorable by older v1 peers.
 
 ### 5.1 Handshake Capabilities & Initial Viewport
 
@@ -423,3 +423,62 @@ Aquicast v1.2 adds backward-compatible 1-to-N multi-browser window fan-out (supp
    - Fragment parameters are order-independent (and preserve `mse=1` if present). Clients MUST extract `token` into memory on load (and `hashchange`) and immediately strip `token=` via `history.replaceState` while preserving `#win=...` (and `mse=1` if present) so page reloads retain window mode without leaking the token in URL history.
 9. **`parentWinId` Modal Child Stack Routing**:
    - In `"window"` mode pinned to root window `P`, when `layout` introduces a newly added window `C` whose `parentWinId` ancestor chain reaches `P` (walked up to depth 16 with cycle detection, covering both native Wayland modal dialogs and emitter-synthesized logical parents such as `PortalFileChooser` `zenity`/`kdialog`), the client pushes `C` onto a temporary `modalStack`, switches `visible` and focus to `C` (showing a `Dialog for <P.title>` indicator), and automatically pops back to `P` (or the previous stack top) when `C` closes. If `P` itself disappears from `layout`, the client clears `modalStack` and displays a closed-window action card instead of a dead black screen.
+
+### 5.8 Multi-Workspace (`"workspaces"`)
+
+Aquicast v1.3 introduces a unified Hyprland-style multi-workspace model (`1..9`), preserving `"v": 1` and the **24-byte binary video header unchanged**. Every connected browser window operates as a complete workspace view (`mode: "workspace"`) with its own filtered tab bar, independent `1|2` scrolling columns, app launcher targeting the active workspace, window move/tear-off controls, and per-column `4/4` evicted resume overlays.
+
+1. **Feature advertisement & workspace assignment (`server_hello`)**:
+   - `features` includes `"workspaces"` (alongside `"fanout"`, `"viewport"`, `"active-set"`, `"launcher"`, etc.).
+   - `ws` (`integer`, optional; `1..9`): server-assigned active workspace ID for this session. When omitted by older emitters, clients default to workspace `1`.
+2. **`client_hello` optional workspace request** (Client → Emitter):
+   ```json
+   {
+     "t": "client_hello",
+     "v": 1,
+     "auth": "0123456789abcdef0123456789abcdef",
+     "clientId": "a1b2c3d4e5f60718",
+     "mode": "workspace",
+     "ws": 0,
+     "profiles": ["atlas-hevc", "atlas-h264"],
+     "maxStreams": 4,
+     "maxTexSize": 4096,
+     "maxFps": 60,
+     "vw": 1280, "vh": 800, "dpr": 1.5
+   }
+   ```
+   - `clientId` (`string`, optional): matches `^[0-9a-f]{16,32}$`. When browser `sessionStorage` and `window.name` both hold the same `clientId` (same-tab reload OR Chrome "Duplicate Tab"), clients perform a fast (`~25 ms`) `BroadcastChannel("aq_cid_v1")` claim probe (`{t: "probe", cid}` → `{t: "in_use", cid}`). If a live peer tab replies, the duplicate tab mints a fresh `clientId` and resets its initial `ws` request to `0` (`auto`) instead of superseding the original tab.
+   - `mode`: `"workspace"`.
+   - `ws` (`integer`, optional; `0..9`): `0` requests auto-assignment of the lowest workspace `1..9` not currently viewed by another online session; `1..9` binds directly to workspace `ws`.
+3. **Collaborative viewing & `layout` additions** (Emitter → Client):
+   - Multiple browser windows MAY view the same workspace concurrently without kicking or swapping one another.
+   - `layout.wsViewers` (`integer[]`, optional): sorted array of active workspace IDs (`1..9`) with multiplicity — one entry per online session (e.g., `[1, 1, 2]`). The peer viewer count for workspace `k` is `max(0, count(wsViewers, k) - (k === myWs ? 1 : 0))`. Clients display a subtle green peer-viewer dot on any workspace pill where `peerCount > 0`. No peer `clientId`s are exposed.
+   - `layout.tiles[].ws` (`integer`, optional; `1..9`, defaulting to `1` when omitted by older emitters): workspace ID owning the window.
+   - `layout.tiles[]` continues listing all open windows across all workspaces so clients maintain workspace occupancy badges, move-to-workspace menus, and instant workspace switching.
+   - **Workspace focus isolation**: clients filter visible columns, tabs, and local focus strictly to their active workspace `myWs` (saving and restoring per-workspace `[scrollIdx, focusedId]`). Only windows newly created in `myWs` or moved into `myWs` auto-focus in `myWs`; windows opening in other workspaces MUST NOT steal focus or scroll position.
+4. **`viewport` workspace binding & empty-workspace encoder sleep** (Client → Emitter):
+   ```json
+   {"t": "viewport", "w": 1440, "h": 876, "dpr": 2.0, "cols": 1, "visible": [], "mode": "workspace", "ws": 2}
+   ```
+   - `ws` (`integer`, optional; `1..9`): active workspace currently viewed by this session. Updating `ws` in `viewport` switches the session's workspace live and updates `layout.wsViewers` without reconnecting.
+   - **Empty-workspace `visible: []` invariant**: clients MUST always include `visible`, sending `visible: []` whenever the active workspace has `0` windows. This ensures the emitter does not pull windows from workspace `1` into the visible union `V` and can pause the hardware encoder (`0 FPS`) when all online sessions are viewing empty workspaces.
+   - **Per-column eviction overlay**: when a visible column in the active workspace is evicted from the `4/4` MRU shared atlas union (`streamId === 0 || w < 1 || h < 1`), clients preserve that column's `<canvas>` snapshot (Mode 3 invariant) and render a per-column clickable overlay (`Slot limit (4/4) · Click to resume`) that sends `win_ctrl(winId, "focus", focused: true)` + `viewport` without disrupting sibling columns.
+5. **Workspace-targeted `app_launch`** (Client → Emitter):
+   ```json
+   {"t": "app_launch", "instId": "debian", "appKey": "foot", "ws": 2}
+   ```
+   - `ws` (`integer`, optional; `1..9`): places the newly launched application window directly in workspace `ws`.
+6. **Window move operation (`win_ctrl` `op: "move_ws"`)** (Client → Emitter):
+   ```json
+   {"t": "win_ctrl", "winId": 3, "op": "move_ws", "ws": 2}
+   ```
+   - Extends `win_ctrl.op` with `"move_ws"` and required `ws` (`integer`, `1..9`), moving `winId` to workspace `ws`.
+7. **URL Fragment Launch Semantics (`#token=<32hex>&ws=<1..9|auto>&mse=1`)**:
+   - Plain `#token=<32hex>` (no `ws=`) or `#token=<32hex>&ws=auto` sends `ws: 0` in `client_hello`, so opening multiple tabs with the same URL automatically assigns distinct free workspaces (`WS 1`, `WS 2`, ...).
+   - `#token=<32hex>&ws=<1..9>` sends `ws: <1..9>` in `client_hello`.
+   - Clients extract `token` into memory and immediately strip `token=` via `history.replaceState`, keeping `#ws=<assignedWs>` (and `&mse=1` if active) so reloads stay on the same workspace without leaking tokens. Legacy `#win=...` parameters are ignored and stripped gracefully.
+8. **Workspace Strip & Keyboard Shortcuts**:
+   - The top bar always displays workspace pills `1` `2` `3` `4`, plus dynamically displays any workspace `5..9` that is active, has `>= 1` window, or is viewed by another peer browser, followed by `+WS`.
+   - `Alt+Shift+Digit1..Digit9` (matched via `KeyboardEvent.code`, `!ctrlKey && !metaKey`) switches the current browser window to `WS 1..9`.
+   - `Ctrl+Alt+Shift+Digit1..Digit9` (`ctrlKey && altKey && shiftKey && !metaKey`) moves the currently focused window to `WS 1..9`.
+   - `Alt+BracketLeft` / `Alt+BracketRight` and `Alt+Wheel` navigate columns within the current workspace. Matching `keyup` events for swallowed shortcuts are also swallowed.

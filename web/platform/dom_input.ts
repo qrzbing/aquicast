@@ -238,6 +238,7 @@ export function initInput(
   send: (m: ControlMessage) => void, lay: LayoutState, foc: (id: number) => void,
   isBlocked: () => boolean, onNav: (delta: number) => boolean | void, onScroll: (delta: number) => boolean | void,
   wsEl: HTMLElement, ime: HTMLTextAreaElement, bar: HTMLElement, onLock: () => void = noop,
+  onSwitchWs?: (ws: number) => void, onMoveWs?: (ws: number) => void,
 ): void {
   _send = send; _lay = lay; _foc = foc; _isBlocked = isBlocked; _onLock = onLock; imeEl = ime; barEl = bar;
   comp = copying = false; compWinId = null;
@@ -410,6 +411,15 @@ export function initInput(
     if (isBlocked()) return;
     if (down) {
       if (isImeKey(ev) || isTextPass(ev)) return;
+      const dm = /^Digit([1-9])$/.exec(c);
+      if (dm && ev.altKey && ev.shiftKey && !ev.metaKey) {
+        const targetWs = +dm[1];
+        if (ev.ctrlKey) {
+          if (onMoveWs) { if (!ev.repeat) onMoveWs(targetWs); pd(ev); navSwallowed.add(c); return; }
+        } else if (onSwitchWs) {
+          if (!ev.repeat) onSwitchWs(targetWs); pd(ev); navSwallowed.add(c); return;
+        }
+      }
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (c === 'BracketLeft' || c === 'BracketRight')) {
         if (onNav(c === 'BracketLeft' ? -1 : 1) !== false) { pd(ev); navSwallowed.add(c); return; }
       }

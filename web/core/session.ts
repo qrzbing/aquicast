@@ -3,7 +3,7 @@
 // Pure logic: zero DOM or browser APIs.
 
 import {
-  PROTOCOL_VERSION, WS_CLOSE_AUTH_FAILED, WS_CLOSE_MAX_CLIENTS,
+  isValidWorkspace, MAX_WORKSPACE, PROTOCOL_VERSION, WS_CLOSE_AUTH_FAILED, WS_CLOSE_MAX_CLIENTS,
   type ClientHelloMsg, type ClientMode, type ControlMessage, type KeyframeReqMsg, type PingMsg, type PongMsg,
 } from './proto.ts';
 
@@ -14,14 +14,14 @@ export type SessionState = 'disconnected' | 'connecting' | 'authenticating' | 'c
 export interface ClientViewport { vw?: number; vh?: number; dpr?: number; }
 export interface ClientCaps extends ClientViewport {
   profiles: string[]; maxStreams: number; maxTexSize: number; maxFps: number;
-  clientId?: string; mode?: ClientMode; pinWinId?: number;
+  clientId?: string; mode?: ClientMode; pinWinId?: number; ws?: number;
 }
 export interface SessionStats {
   fps: number; rttMs: number; encLatUs: number; kbps: number;
   framesDecoded: number; dropped: number; profile: string; emitter: string;
 }
 export interface Session {
-  _state: SessionState; _profile: string; _emitter: string; _features: string[];
+  _state: SessionState; _profile: string; _emitter: string; _features: string[]; _ws: number;
   _err: string; _closeCode: number;
   _pingAt: number; _pongAt: number; _rtt: number; _lat: number; _dropped: number;
   _wAt: number; _wF: number; _wB: number; _fps: number; _kbps: number; _frames: number;
@@ -32,7 +32,7 @@ const isFatal = (c: number) => c >= WS_CLOSE_AUTH_FAILED && c <= WS_CLOSE_MAX_CL
 const fail = (s: Session, err: string) => (s._state = 'error', s._err = err), mp = () => new Map<number, number>();
 
 export const createSession = (): Session => ({
-  _state: 'disconnected', _profile: '', _emitter: '', _features: [], _err: '', _closeCode: 0,
+  _state: 'disconnected', _profile: '', _emitter: '', _features: [], _ws: 0, _err: '', _closeCode: 0,
   _pingAt: 0, _pongAt: 0, _rtt: 0, _lat: 0, _dropped: 0,
   _wAt: 0, _wF: 0, _wB: 0, _fps: 0, _kbps: 0, _frames: 0, _kf: mp(), _stall: mp(),
 });
@@ -43,7 +43,7 @@ export const sessionRoll = (s: Session, now: number): void => {
 };
 
 export const sessionBeginConnect = (s: Session): void => {
-  s._state = 'connecting'; s._err = ''; s._closeCode = 0; s._features = [];
+  s._state = 'connecting'; s._err = ''; s._closeCode = 0; s._features = []; s._ws = 0;
 };
 
 export const sessionHasFeature = (s: Session, name: string): boolean => s._features.includes(name);
@@ -68,6 +68,7 @@ export const sessionOnOpen = (
   if (caps.clientId) m.clientId = caps.clientId;
   if (caps.mode) m.mode = caps.mode;
   if (caps.pinWinId != null && Number.isFinite(caps.pinWinId) && caps.pinWinId > 0) m.pinWinId = caps.pinWinId;
+  if (caps.ws != null && Number.isInteger(caps.ws) && caps.ws >= 0 && caps.ws <= MAX_WORKSPACE) m.ws = caps.ws;
   return m;
 };
 
@@ -75,7 +76,9 @@ export function sessionOnControl(s: Session, m: ControlMessage, now: number): { 
   const t = m.t;
   if (t === 'server_hello') {
     if (m.v !== 1) return fail(s, 'v' + m.v), { fatal: true };
-    s._state = 'connected'; s._profile = m.profile; s._emitter = m.emitter; s._features = m.features; s._pingAt = s._pongAt = now;
+    s._state = 'connected'; s._profile = m.profile; s._emitter = m.emitter; s._features = m.features;
+    s._ws = isValidWorkspace(m.ws) ? m.ws : 0;
+    s._pingAt = s._pongAt = now;
   } else if (t === 'error') {
     s._err = `${m.code} ${m.msg}`;
     if (isFatal(m.code)) return s._state = 'error', s._closeCode = m.code, { fatal: true };
@@ -90,7 +93,7 @@ export function sessionOnControl(s: Session, m: ControlMessage, now: number): { 
 
 export const sessionOnClose = (s: Session, code: number, reason = ''): void => {
   const f = isFatal(code);
-  s._closeCode = code; s._stall.clear(); s._kf.clear(); s._features = [];
+  s._closeCode = code; s._stall.clear(); s._kf.clear(); s._features = []; s._ws = 0;
   s._state = f ? 'error' : 'disconnected';
   if (reason || f) s._err = reason || '' + code;
 };

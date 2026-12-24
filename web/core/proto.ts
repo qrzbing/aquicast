@@ -11,9 +11,15 @@ export const MAX_DROP_BATCH_BYTES = 256 * M;
 export const MAX_DROP_FILES = 16;
 export const MAX_CLIP_IMAGE_BYTES = 16 * M;
 export const WS_CLOSE_AUTH_FAILED = 4001, WS_CLOSE_PROTO_MISMATCH = 4002, WS_CLOSE_SUPERSEDED = 4003, WS_CLOSE_MAX_CLIENTS = 4004;
+export const MIN_WORKSPACE = 1, MAX_WORKSPACE = 9, DEFAULT_WORKSPACE = 1, DEFAULT_WS_PILLS = 4;
 export const BASELINE_PROFILE = 'atlas-h264';
 export type ClientMode = 'workspace' | 'window';
-export interface LaunchFragment { token: string | null; win: 'auto' | number | null; cleanHash: string; }
+export interface LaunchFragment {
+  token: string | null;
+  ws: 'auto' | number | null;
+  win: 'auto' | number | null;
+  cleanHash: string;
+}
 
 export interface VideoHeader {
   type: number; flags: number; streamId: number; seq: number;
@@ -25,7 +31,7 @@ export interface LayoutStream { id: number; codec: string; w: number; h: number;
 export interface LayoutTile {
   winId: number; streamId: number; x: number; y: number; w: number; h: number;
   lw: number; lh: number; scale: number; title: string; appId: string;
-  parentWinId: number; focused: boolean; imeActive: boolean; ptrLocked?: boolean; claimed?: boolean;
+  parentWinId: number; focused: boolean; imeActive: boolean; ptrLocked?: boolean; claimed?: boolean; ws?: number;
 }
 export interface PongStats { submitted: number; encoded: number; dropped: number; encLatUs: number; }
 export interface LauncherApp { instId: string; instName: string; appKey: string; name: string; }
@@ -33,13 +39,13 @@ export interface ClientHelloMsg {
   t: 'client_hello'; v: number; auth: string; profiles: string[];
   maxStreams: number; maxTexSize: number; maxFps: number;
   vw?: number; vh?: number; dpr?: number;
-  clientId?: string; mode?: ClientMode; pinWinId?: number;
+  clientId?: string; mode?: ClientMode; pinWinId?: number; ws?: number;
 }
-export interface ServerHelloMsg { t: 'server_hello'; v: number; profile: string; emitter: string; features: string[]; }
+export interface ServerHelloMsg { t: 'server_hello'; v: number; profile: string; emitter: string; features: string[]; ws?: number; }
 export interface ErrorMsg { t: 'error'; code: number; msg: string; }
-export interface LayoutMsg { t: 'layout'; epoch: number; gutter: number; streams: LayoutStream[]; tiles: LayoutTile[]; }
+export interface LayoutMsg { t: 'layout'; epoch: number; gutter: number; streams: LayoutStream[]; tiles: LayoutTile[]; wsViewers?: number[]; }
 export interface WinMetaMsg { t: 'win_meta'; winId: number; title?: string; imeActive?: boolean; ptrLocked?: boolean; }
-export interface WinCtrlMsg { t: 'win_ctrl'; winId: number; op: 'resize' | 'focus' | 'close' | 'ptr_lock'; w?: number; h?: number; scale?: number; focused?: boolean; ptrLocked?: boolean; }
+export interface WinCtrlMsg { t: 'win_ctrl'; winId: number; op: 'resize' | 'focus' | 'close' | 'ptr_lock' | 'move_ws'; w?: number; h?: number; scale?: number; focused?: boolean; ptrLocked?: boolean; ws?: number; }
 export interface KeyframeReqMsg { t: 'keyframe_req'; streamId: number; reason: string; }
 export type PointerOp = 'move' | 'down' | 'up' | 'leave' | 'rel' | 'touch_down' | 'touch_move' | 'touch_up';
 export interface PointerMsg { t: 'pointer'; winId: number; op: PointerOp; x?: number; y?: number; dx?: number; dy?: number; btn?: number; id?: number; src?: 'mouse' | 'touch' | 'ray'; ts: number; }
@@ -50,10 +56,10 @@ export interface ClipboardMsg { t: 'clipboard'; text: string; seq: number; }
 export interface ClipboardImgMsg { t: 'clipboard_img'; seq: number; mime: string; size: number; }
 export interface PingMsg { t: 'ping'; t0: number; }
 export interface PongMsg { t: 'pong'; t0: number; serverUs?: number; stats?: PongStats; }
-export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; mode?: ClientMode; }
+export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; mode?: ClientMode; ws?: number; }
 export interface AppListReqMsg { t: 'app_list_req'; }
 export interface AppListMsg { t: 'app_list'; enabled: boolean; reason?: string; apps: LauncherApp[]; }
-export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string; }
+export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string; ws?: number; }
 export interface AppLaunchAckMsg { t: 'app_launch_ack'; instId: string; appKey: string; ok: boolean; msg: string; }
 export type ControlMessage =
   | ClientHelloMsg | ServerHelloMsg | ErrorMsg | LayoutMsg | WinMetaMsg | WinCtrlMsg
@@ -95,9 +101,13 @@ export function parseTokenFragment(hash: string): string | null {
 }
 
 export const isValidClientId = (s: string): boolean => typeof s === 'string' && /^[0-9a-f]{16,32}$/.test(s);
+export const isValidWorkspace = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isInteger(n) && n >= MIN_WORKSPACE && n <= MAX_WORKSPACE;
+const isClientWs = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= MAX_WORKSPACE;
 
 export function parseLaunchFragment(hash: string): LaunchFragment {
-  let token: string | null = null, win: 'auto' | number | null = null, mse = false;
+  let token: string | null = null, ws: 'auto' | number | null = null, win: 'auto' | number | null = null, mse = false;
   const raw = (hash || '').replace(/^#/, '');
   for (const part of raw.split('&')) {
     if (!part) continue;
@@ -108,6 +118,12 @@ export function parseLaunchFragment(hash: string): LaunchFragment {
       try {
         const v = decodeURIComponent(vRaw).trim();
         if (v && !/\s/.test(v)) token = v;
+      } catch {}
+    } else if (k === 'ws') {
+      try {
+        const v = decodeURIComponent(vRaw).trim().toLowerCase();
+        if (v === 'auto') ws = 'auto';
+        else if (/^[1-9]$/.test(v)) ws = Number(v);
       } catch {}
     } else if (k === 'win') {
       try {
@@ -123,9 +139,9 @@ export function parseLaunchFragment(hash: string): LaunchFragment {
     }
   }
   const kept: string[] = [];
-  if (win != null) kept.push('win=' + win);
+  if (ws != null) kept.push('ws=' + ws);
   if (mse) kept.push('mse=1');
-  return { token, win, cleanHash: kept.length ? '#' + kept.join('&') : '' };
+  return { token, ws, win, cleanHash: kept.length ? '#' + kept.join('&') : '' };
 }
 
 export function isAllowedCastWsOrigin(
@@ -213,33 +229,41 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
     (raw.dpr !== undefined && (!isNum(raw.dpr) || raw.dpr <= 0)) ||
     (raw.clientId !== undefined && typeof raw.clientId !== 'string') ||
     (raw.mode !== undefined && !isMode(raw.mode)) ||
-    (raw.pinWinId !== undefined && (!isNum(raw.pinWinId) || raw.pinWinId < 0))
+    (raw.pinWinId !== undefined && (!isNum(raw.pinWinId) || raw.pinWinId < 0)) ||
+    (raw.ws !== undefined && !isClientWs(raw.ws))
   )) return null;
+  if (raw.t === 'server_hello' && raw.ws !== undefined && !isValidWorkspace(raw.ws)) return null;
   if (raw.t === 'viewport' && (
     (raw.w as number) < 0 || (raw.h as number) < 0 || (raw.dpr as number) <= 0 ||
     (raw.cols !== 1 && raw.cols !== 2) ||
-    (raw.mode !== undefined && !isMode(raw.mode))
+    (raw.mode !== undefined && !isMode(raw.mode)) ||
+    (raw.ws !== undefined && !isValidWorkspace(raw.ws))
   )) return null;
   if (raw.t === 'layout' && (
     !Array.isArray(raw.streams) || !Array.isArray(raw.tiles) ||
+    (raw.wsViewers !== undefined && !(Array.isArray(raw.wsViewers) && raw.wsViewers.every(isValidWorkspace))) ||
     !raw.streams.every((s) => hasShape(s, STREAM_SPEC) && (s as any).id > 0) ||
     !raw.tiles.every((t) =>
       hasShape(t, TILE_SPEC) && (t as any).streamId >= 0 &&
       ((t as any).ptrLocked === undefined || typeof (t as any).ptrLocked === 'boolean') &&
-      ((t as any).claimed === undefined || typeof (t as any).claimed === 'boolean'))
+      ((t as any).claimed === undefined || typeof (t as any).claimed === 'boolean') &&
+      ((t as any).ws === undefined || isValidWorkspace((t as any).ws)))
   )) return null;
   if (raw.t === 'app_list' && (
     (raw.reason !== undefined && typeof raw.reason !== 'string') ||
     !Array.isArray(raw.apps) || !raw.apps.every((a) => hasShape(a, APP_SPEC))
   )) return null;
+  if (raw.t === 'app_launch' && raw.ws !== undefined && !isValidWorkspace(raw.ws)) return null;
   if (raw.t === 'win_meta' && (
     (raw.title !== undefined && typeof raw.title !== 'string') ||
     (raw.imeActive !== undefined && typeof raw.imeActive !== 'boolean') ||
     (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean')
   )) return null;
   if (raw.t === 'win_ctrl' && (
-    !/^(resize|focus|close|ptr_lock)$/.test(raw.op as string) ||
-    (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean')
+    !/^(resize|focus|close|ptr_lock|move_ws)$/.test(raw.op as string) ||
+    (raw.ptrLocked !== undefined && typeof raw.ptrLocked !== 'boolean') ||
+    (raw.ws !== undefined && !isValidWorkspace(raw.ws)) ||
+    (raw.op === 'move_ws' && !isValidWorkspace(raw.ws))
   )) return null;
   if (raw.t === 'pointer' && !/^(move|down|up|leave|rel|touch_down|touch_move|touch_up)$/.test(raw.op as string)) return null;
   if (raw.t === 'clipboard_img' && (

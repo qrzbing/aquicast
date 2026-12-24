@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import {
   buildCleanHash, buildWindowLaunchUrl, CLIENT_ID_STORAGE_KEY, createFanoutState,
   fanoutMarkAwaitLaunch, fanoutOnDisconnect, fanoutOnLayout, fanoutPinWindow,
-  fanoutSetAuto, fanoutSetWorkspace, getFanoutActiveWinId, getFanoutPinHint,
+  fanoutSetAuto, fanoutSetWorkspace, getAncestorDepth, getFanoutActiveWinId, getFanoutPinHint,
   getFanoutVisibleWinIds, getModalParentTitle, getOrCreateClientId, isDescendantOf,
-  isTileEvicted, type SimpleStorage,
+  isTileEvicted, WIN_CID_PREFIX, type NameCarrier, type SimpleStorage,
 } from '../core/fanout.ts';
 import { commitLayout, createLayoutState } from '../core/layout.ts';
 import {
@@ -16,8 +16,9 @@ import {
 } from '../core/proto.ts';
 import {
   createSession, sessionBeginConnect, sessionHasFeature, sessionOnClose,
-  sessionOnControl, sessionOnOpen,
+  sessionOnControl, sessionOnOpen, sessionSyncCodec,
 } from '../core/session.ts';
+import { MseDecoderPool } from '../platform/decoder_mse.ts';
 
 const VP = { w: 1280, h: 800 };
 
@@ -105,14 +106,22 @@ test('proto v1.2: parseLaunchFragment handles #token=, #win=3, #win=auto, order 
   assert.equal(parseTokenFragment(`#token=${tok}&win=3`), tok);
   assert.equal(parseTokenFragment(`#win=3&token=${tok}`), tok);
 
-  // URL and cleanHash builders
+  // URL and cleanHash builders (including P2-5 mse=1 preservation)
   assert.equal(
     buildWindowLaunchUrl('http://127.0.0.1:18765', '/', tok, 3),
     `http://127.0.0.1:18765/#token=${tok}&win=3`,
   );
   assert.equal(
+    buildWindowLaunchUrl('http://127.0.0.1:18765', '/', tok, 3, true),
+    `http://127.0.0.1:18765/#token=${tok}&win=3&mse=1`,
+  );
+  assert.equal(
     buildWindowLaunchUrl('https://box.ts.net', '/cast/', tok, 'auto'),
     `https://box.ts.net/cast/#token=${tok}&win=auto`,
+  );
+  assert.equal(
+    buildWindowLaunchUrl('https://box.ts.net', '/cast/', tok, 'auto', true),
+    `https://box.ts.net/cast/#token=${tok}&win=auto&mse=1`,
   );
   assert.equal(buildCleanHash(null, false), '');
   assert.equal(buildCleanHash(null, true), '#mse=1');
@@ -121,10 +130,10 @@ test('proto v1.2: parseLaunchFragment handles #token=, #win=3, #win=auto, order 
 });
 
 // ---------------------------------------------------------------------------
-// 2. clientId Validation & sessionStorage Persistence (getOrCreateClientId)
+// 2. clientId Validation & sessionStorage + window.name Persistence (P0-1)
 // ---------------------------------------------------------------------------
 
-test('fanout: isValidClientId and getOrCreateClientId stability across reloads and storage errors', () => {
+test('fanout P0-1: getOrCreateClientId separates window.open/Duplicate Tab clones while preserving same-tab reload', () => {
   assert.equal(isValidClientId('0123456789abcdef'), true);
   assert.equal(isValidClientId('0123456789abcdef0123456789abcdef'), true);
   assert.equal(isValidClientId('a1b2c3d4e5f6071899aa'), true);
@@ -144,35 +153,62 @@ test('fanout: isValidClientId and getOrCreateClientId stability across reloads a
     };
   };
 
-  // Stable across reloads in the same tab storage
-  const tabA = makeMockStorage();
-  const cid1 = getOrCreateClientId(tabA);
-  assert.equal(isValidClientId(cid1), true);
-  assert.equal(tabA.data.get(CLIENT_ID_STORAGE_KEY), cid1);
-  assert.equal(getOrCreateClientId(tabA), cid1);
+  // 1. Fresh Hub tab -> generates valid clientId and writes BOTH sessionStorage and window.name
+  const hubStorage = makeMockStorage();
+  const hubWin: NameCarrier = { name: '' };
+  const hubCid = getOrCreateClientId(hubStorage, hubWin);
+  assert.equal(isValidClientId(hubCid), true);
+  assert.equal(hubStorage.data.get(CLIENT_ID_STORAGE_KEY), hubCid);
+  assert.equal(hubWin.name, WIN_CID_PREFIX + hubCid);
 
-  // Distinct in a separate browser window/tab storage
-  const tabB = makeMockStorage();
-  const cid2 = getOrCreateClientId(tabB);
-  assert.equal(isValidClientId(cid2), true);
-  assert.notEqual(cid2, cid1);
+  // 2. Same-tab reload (matching sessionStorage + window.name) preserves exact same clientId
+  assert.equal(getOrCreateClientId(hubStorage, hubWin), hubCid);
 
-  // Invalid stored value is regenerated and overwritten
-  const corrupt = makeMockStorage({ [CLIENT_ID_STORAGE_KEY]: 'NOT-VALID' });
-  const cid3 = getOrCreateClientId(corrupt);
-  assert.equal(isValidClientId(cid3), true);
-  assert.equal(corrupt.data.get(CLIENT_ID_STORAGE_KEY), cid3);
+  // 3. P0-1: window.open('_blank') / Duplicate Tab shallow-copies sessionStorage['aq_cid']
+  //    while resetting window.name = '' -> MUST mint a distinct clientId without touching Hub!
+  const popupStorage = makeMockStorage({ [CLIENT_ID_STORAGE_KEY]: hubCid });
+  const popupWin: NameCarrier = { name: '' };
+  const popupCid = getOrCreateClientId(popupStorage, popupWin);
+  assert.equal(isValidClientId(popupCid), true);
+  assert.notEqual(popupCid, hubCid);
+  assert.equal(popupStorage.data.get(CLIENT_ID_STORAGE_KEY), popupCid);
+  assert.equal(popupWin.name, WIN_CID_PREFIX + popupCid);
+  assert.equal(hubStorage.data.get(CLIENT_ID_STORAGE_KEY), hubCid); // Hub untouched
 
-  // Sandboxed / throwing sessionStorage falls back gracefully without throwing
+  // Reloading that pop-out window preserves its new distinct clientId
+  assert.equal(getOrCreateClientId(popupStorage, popupWin), popupCid);
+
+  // 4. Throwing sessionStorage with valid window.name still preserves clientId across reloads
   const throwingStorage: SimpleStorage = {
     getItem() { throw new Error('SecurityError'); },
     setItem() { throw new Error('QuotaExceededError'); },
   };
-  const cid4 = getOrCreateClientId(throwingStorage);
-  assert.equal(isValidClientId(cid4), true);
+  const privWin: NameCarrier = { name: '' };
+  const privCid = getOrCreateClientId(throwingStorage, privWin);
+  assert.equal(isValidClientId(privCid), true);
+  assert.equal(privWin.name, WIN_CID_PREFIX + privCid);
+  assert.equal(getOrCreateClientId(throwingStorage, privWin), privCid);
 
-  // Null storage works gracefully
-  assert.equal(isValidClientId(getOrCreateClientId(null)), true);
+  // 5. Cleared sessionStorage with valid window.name recovers clientId and writes it back
+  const clearedStorage = makeMockStorage();
+  assert.equal(getOrCreateClientId(clearedStorage, privWin), privCid);
+  assert.equal(clearedStorage.data.get(CLIENT_ID_STORAGE_KEY), privCid);
+
+  // 6. Corrupted sessionStorage + unrelated window.name regenerates valid clientId
+  const corrupt = makeMockStorage({ [CLIENT_ID_STORAGE_KEY]: 'NOT-VALID' });
+  const unrelatedWin: NameCarrier = { name: 'other_window_name' };
+  const cid3 = getOrCreateClientId(corrupt, unrelatedWin);
+  assert.equal(isValidClientId(cid3), true);
+  assert.equal(corrupt.data.get(CLIENT_ID_STORAGE_KEY), cid3);
+  assert.equal(unrelatedWin.name, WIN_CID_PREFIX + cid3);
+
+  // 7. Null storage and throwing window.name getter/setter fall back gracefully without throwing
+  const throwingWin = {
+    get name(): string { throw new Error('blocked'); },
+    set name(_v: string) { throw new Error('blocked'); },
+  };
+  assert.equal(isValidClientId(getOrCreateClientId(null, null)), true);
+  assert.equal(isValidClientId(getOrCreateClientId(throwingStorage, throwingWin)), true);
 });
 
 // ---------------------------------------------------------------------------
@@ -229,6 +265,17 @@ test('session v1.2: client_hello carries clientId/mode/pinWinId and 4004 is fata
   assert.equal(s._state, 'connecting');
   assert.equal(s._closeCode, 0);
   assert.equal(s._err, '');
+
+  // P2-6: sessionSyncCodec updates HUD profile on mid-stream HEVC -> H.264 downgrade
+  s._profile = 'atlas-hevc';
+  sessionSyncCodec(s, 'avc1.640033');
+  assert.equal(s._profile, 'atlas-h264');
+  sessionSyncCodec(s, 'hvc1.1.6.L123.B0');
+  assert.equal(s._profile, 'atlas-hevc');
+  sessionSyncCodec(s, 'hev1.1.6.L123.B0');
+  assert.equal(s._profile, 'atlas-hevc');
+  sessionSyncCodec(s, 'av01.0.08M.08'); // unknown / non-atlas codec preserves existing profile
+  assert.equal(s._profile, 'atlas-hevc');
 });
 
 // ---------------------------------------------------------------------------
@@ -348,8 +395,97 @@ test('fanout: isDescendantOf walks ancestor chains up to depth 16 with cycle pro
   // Depth boundary: 16 hops succeeds, 17 hops stops cleanly
   const chain = new Map<number, { parentWinId: number }>([[100, { parentWinId: 0 }]]);
   for (let i = 1; i <= 17; i++) chain.set(100 + i, { parentWinId: 100 + i - 1 });
+  assert.equal(getAncestorDepth(chain, 101, 100), 1);
+  assert.equal(getAncestorDepth(chain, 116, 100), 16);
+  assert.equal(getAncestorDepth(chain, 117, 100), -1);
   assert.equal(isDescendantOf(chain, 116, 100), true);
   assert.equal(isDescendantOf(chain, 117, 100), false);
+});
+
+test('fanout P0-2: two-step CB_OPEN -> CB_PARENT, late intermediate reparenting, and manual parent switch non-repush', () => {
+  // 1. Two-step CB_OPEN(C, parentWinId: 0) followed by CB_PARENT(C, parentWinId: P)
+  const lay = createLayoutState();
+  const f = createFanoutState(1);
+
+  const m1 = makeLayout(1, [makeTile(1, { title: 'Zed' })]);
+  fanoutOnLayout(f, lay, m1, commitLayout(lay, m1, VP));
+  assert.equal(getFanoutActiveWinId(f), 1);
+
+  // Step 1: CB_OPEN arrives before CB_PARENT -> C enters with parentWinId: 0 (added=[2])
+  const m2 = makeLayout(2, [
+    makeTile(1, { title: 'Zed' }),
+    makeTile(2, { title: 'Save File', appId: 'zenity', parentWinId: 0 }),
+  ]);
+  const r2 = fanoutOnLayout(f, lay, m2, commitLayout(lay, m2, VP));
+  assert.deepEqual(f.modalStack, []);
+  assert.equal(r2.activeWinId, 1);
+  assert.equal(r2.focusWinId, null);
+
+  // Step 2: CB_PARENT / late appId arrives -> C now has parentWinId: 1 (added=[])!
+  const m3 = makeLayout(3, [
+    makeTile(1, { title: 'Zed' }),
+    makeTile(2, { title: 'Save File', appId: 'zenity', parentWinId: 1 }),
+  ]);
+  const added3 = commitLayout(lay, m3, VP);
+  assert.deepEqual(added3, []);
+  const r3 = fanoutOnLayout(f, lay, m3, added3);
+  assert.deepEqual(f.modalStack, [2]);
+  assert.equal(r3.activeWinId, 2);
+  assert.equal(r3.focusWinId, 2);
+  assert.equal(r3.viewportChanged, true);
+  assert.equal(r3.modalParentTitle, 'Zed');
+
+  // 2. Manual switch back to P when C was ALREADY a descendant in prevMsg must NOT yank user back to C
+  const rBack = fanoutPinWindow(f, 1, lay);
+  assert.deepEqual(f.modalStack, []);
+  assert.equal(rBack.activeWinId, 1);
+
+  const m4 = makeLayout(4, [
+    makeTile(1, { title: 'Zed - edited' }),
+    makeTile(2, { title: 'Save File', appId: 'zenity', parentWinId: 1 }),
+  ]);
+  const r4 = fanoutOnLayout(f, lay, m4, commitLayout(lay, m4, VP));
+  assert.deepEqual(f.modalStack, []);
+  assert.equal(r4.activeWinId, 1);
+  assert.equal(r4.focusWinId, null);
+  assert.equal(r4.viewportChanged, false);
+
+  // 3. Late reparenting of intermediate parent C (with existing child G.parentWinId = C),
+  //    even when tiles[] lists G before C -> pushes [C, G] sorted by depth so G is on top!
+  const lay2 = createLayoutState();
+  const f2 = createFanoutState(10);
+  const lm1 = makeLayout(1, [
+    makeTile(10, { title: 'App' }),
+    makeTile(20, { title: 'Dialog', parentWinId: 0 }),
+    makeTile(30, { title: 'Confirm', parentWinId: 20 }),
+  ]);
+  fanoutOnLayout(f2, lay2, lm1, commitLayout(lay2, lm1, VP));
+  assert.deepEqual(f2.modalStack, []);
+  assert.equal(getFanoutActiveWinId(f2), 10);
+
+  // Now C (20) reparents to P (10); tiles intentionally put grandchild 30 BEFORE child 20
+  const lm2 = makeLayout(2, [
+    makeTile(30, { title: 'Confirm', parentWinId: 20 }),
+    makeTile(20, { title: 'Dialog', parentWinId: 10 }),
+    makeTile(10, { title: 'App' }),
+  ]);
+  const addedLm2 = commitLayout(lay2, lm2, VP);
+  assert.deepEqual(addedLm2, []);
+  const rl2 = fanoutOnLayout(f2, lay2, lm2, addedLm2);
+  assert.deepEqual(f2.modalStack, [20, 30]);
+  assert.equal(rl2.activeWinId, 30);
+  assert.equal(rl2.focusWinId, 30);
+  assert.equal(rl2.viewportChanged, true);
+
+  // Closing grandchild 30 pops cleanly to child 20
+  const lm3 = makeLayout(3, [
+    makeTile(20, { title: 'Dialog', parentWinId: 10 }),
+    makeTile(10, { title: 'App' }),
+  ]);
+  const rl3 = fanoutOnLayout(f2, lay2, lm3, commitLayout(lay2, lm3, VP));
+  assert.deepEqual(f2.modalStack, [20]);
+  assert.equal(rl3.activeWinId, 20);
+  assert.equal(rl3.focusWinId, 20);
 });
 
 test('fanout: parentWinId modal child stack routes child & grandchild dialogs, ignores unrelated windows, pops back, and handles parent close', () => {
@@ -704,6 +840,148 @@ test('dom_input: window mode disables Alt+[/] and Alt+Wheel Niri navigation whil
     assert.deepEqual(navCalls, [1]);
     assert.deepEqual(scrollCalls, [1]);
     assert.equal(sent.length, 0);
+
+    // P2-4: Clicking evicted #ev backdrop or inner button leaks ZERO pointer events to canvas/Linux app
+    const evOverlay = new FakeEl('div');
+    const evBtn = new FakeEl('button');
+    evOverlay.append(evBtn);
+    wsEl.append(evOverlay);
+    sent.length = 0;
+    wsEl.dispatchEvent({
+      type: 'pointerdown', target: evOverlay, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1,
+      clientX: 100, clientY: 100, timeStamp: 60, preventDefault() {},
+    });
+    wsEl.dispatchEvent({
+      type: 'pointerup', target: evBtn, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0,
+      clientX: 100, clientY: 100, timeStamp: 70, preventDefault() {},
+    });
+    assert.equal(sent.length, 0, 'evicted overlay clicks must not leak pointer events');
+  } finally {
+    Object.assign(g, orig);
+  }
+});
+
+test('decoders P2-2: WebCodecs and MSE pools reset on 60fps <-> 30fps change and ignore stale async callbacks', async () => {
+  const g = globalThis as any;
+  const orig = {
+    VideoDecoder: g.VideoDecoder,
+    document: g.document,
+    window: g.window,
+    ManagedMediaSource: g.ManagedMediaSource,
+    requestAnimationFrame: g.requestAnimationFrame,
+    cancelAnimationFrame: g.cancelAnimationFrame,
+  };
+
+  // 1. WebCodecsDecoderPool: fps change resets decoder & stale output/error callbacks are guarded
+  const createdVDs: FakeVD[] = [];
+  class FakeVD {
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    closed = false;
+    configuredCodec = '';
+    cb: { output: (f: any) => void; error: (e: any) => void };
+    constructor(cb: { output: (f: any) => void; error: (e: any) => void }) {
+      this.cb = cb;
+      createdVDs.push(this);
+    }
+    configure(c: { codec: string }) { this.configuredCodec = c.codec; this.state = 'configured'; }
+    decode() {}
+    close() { this.closed = true; this.state = 'closed'; }
+  }
+  g.document = { createElement: () => ({ getContext: () => null }), body: { append() {} } };
+  g.window = {};
+  g.VideoDecoder = FakeVD;
+
+  try {
+    const { WebCodecsDecoderPool } = await import('../platform/decoder_webcodecs.ts?p22=1');
+    const frames: { sid: number; ptsUs: number }[] = [];
+    const keyReqs: { sid: number; r: string }[] = [];
+    const wcPool = new WebCodecsDecoderPool(
+      (sid, _f, ptsUs) => frames.push({ sid, ptsUs }),
+      (sid, r) => keyReqs.push({ sid, r }),
+      () => false,
+    );
+
+    wcPool.sync([{ id: 1, codec: 'hvc1.1.6.L123.B0', w: 3840, h: 2160, fps: 60 }]);
+    assert.equal(createdVDs.length, 1);
+    const vd1 = createdVDs[0];
+
+    // Same params -> no reset
+    wcPool.sync([{ id: 1, codec: 'hvc1.1.6.L123.B0', w: 3840, h: 2160, fps: 60 }]);
+    assert.equal(createdVDs.length, 1);
+
+    // 4K thermal guardrail 60fps -> 30fps MUST close old decoder and create a fresh one!
+    wcPool.sync([{ id: 1, codec: 'hvc1.1.6.L123.B0', w: 3840, h: 2160, fps: 30 }]);
+    assert.equal(createdVDs.length, 2);
+    assert.equal(vd1.closed, true);
+    const vd2 = createdVDs[1];
+    assert.equal(vd2.closed, false);
+
+    // Stale async output from closed vd1 MUST close VideoFrame and NOT call onFrame
+    let staleFrameClosed = false;
+    vd1.cb.output({ timestamp: 12345, close() { staleFrameClosed = true; } });
+    assert.equal(staleFrameClosed, true);
+    assert.equal(frames.length, 0);
+
+    // Stale async error from closed vd1 MUST NOT reset vd2 or request a keyframe!
+    vd1.cb.error(new Error('stale'));
+    assert.equal(createdVDs.length, 2);
+    assert.equal(vd2.closed, false);
+    assert.equal(keyReqs.length, 0);
+
+    // Active vd2 output works normally
+    vd2.cb.output({ timestamp: 22222, close() {} });
+    assert.deepEqual(frames, [{ sid: 1, ptsUs: 22222 }]);
+
+    // Active vd2 error DOES recover
+    vd2.cb.error(new Error('real'));
+    assert.equal(createdVDs.length, 3);
+    assert.deepEqual(keyReqs, [{ sid: 1, r: 'err' }]);
+    wcPool.closeAll();
+
+    // 2. MseDecoderPool: fps change resets MediaSource/video and ignores stale video onerror
+    const createdVideos: any[] = [];
+    class FakeMMS extends EventTarget {
+      static isTypeSupported = () => true;
+      readyState = 'closed';
+      addSourceBuffer() { return new EventTarget(); }
+    }
+    class FakeVideo extends EventTarget {
+      muted = false; defaultMuted = false; playsInline = false; autoplay = false; disableRemotePlayback = false;
+      style = { cssText: '' };
+      srcObject: any = null;
+      onerror: (() => void) | null = null;
+      onloadeddata: (() => void) | null = null;
+      oncanplay: (() => void) | null = null;
+      setAttribute() {}
+      removeAttribute() {}
+      pause() {}
+      load() {}
+      remove() {}
+    }
+    g.document = { createElement: () => { const v = new FakeVideo(); createdVideos.push(v); return v; }, body: { append() {} } };
+    g.ManagedMediaSource = FakeMMS;
+    g.requestAnimationFrame = () => 1;
+    g.cancelAnimationFrame = () => {};
+
+    const mseKeyReqs: string[] = [];
+    const msePool = new MseDecoderPool(() => {}, (_sid, r) => mseKeyReqs.push(r), () => false);
+    msePool.sync([{ id: 1, codec: 'avc1.640033', w: 3840, h: 2160, fps: 60 }]);
+    assert.equal(createdVideos.length, 1);
+
+    // Same params -> no reset
+    msePool.sync([{ id: 1, codec: 'avc1.640033', w: 3840, h: 2160, fps: 60 }]);
+    assert.equal(createdVideos.length, 1);
+
+    // 60fps -> 30fps -> cleanly recreates MediaSource/video
+    msePool.sync([{ id: 1, codec: 'avc1.640033', w: 3840, h: 2160, fps: 30 }]);
+    assert.equal(createdVideos.length, 2);
+
+    // Stale onerror on old video does NOT trigger recovery on the new decoder
+    createdVideos[0].onerror?.();
+    assert.equal(createdVideos.length, 2);
+    assert.equal(mseKeyReqs.length, 0);
+    msePool.closeAll();
   } finally {
     Object.assign(g, orig);
   }
@@ -726,12 +1004,18 @@ test('v1.2 wiring: build.sh, package.json, spec, template.html, and main.ts inva
   assert.match(spec, /parentWinId/);
 
   const html = fs.readFileSync(new URL('../template.html', import.meta.url), 'utf8');
-  assert.match(html, /<button id=ev hidden>Slot limit \(4\/4\) · Click to resume<\/button>/);
+  assert.match(html, /<div id=ev hidden><button type=button>Slot limit \(4\/4\) · Click to resume<\/button><\/div>/);
+  assert.match(html, /#ev\{position:absolute;inset:0;/);
   assert.match(html, /<div id=sw hidden><\/div>/);
   assert.match(html, /<div id=lim hidden><\/div>/);
   assert.match(html, /<div id=wt hidden>/);
 
   const mainSrc = fs.readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
+  assert.match(mainSrc, /getOrCreateClientId\(undefined,\s*W\)/);
+  assert.match(mainSrc, /buildWindowLaunchUrl\(L\.origin,\s*L\.pathname,\s*tok,\s*win,\s*forceMse\)/);
+  assert.match(mainSrc, /buildWindowLaunchUrl\(L\.origin,\s*L\.pathname,\s*tok,\s*'auto',\s*forceMse\)/);
+  assert.match(mainSrc, /sessionSyncCodec\(sess,\s*msg\.streams\[0\]\.codec\)/);
+  assert.match(mainSrc, /fanoutMarkAwaitLaunch\(fanout,\s*false\),\s*30000/);
   assert.match(mainSrc, /Session limit reached \(4\/4\)/);
   assert.match(mainSrc, /Close another Aquicast browser window, then click Retry\./);
   assert.match(mainSrc, /Dialog for \$\{mp\}/);

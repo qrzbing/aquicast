@@ -48,6 +48,11 @@ export const sessionBeginConnect = (s: Session): void => {
 
 export const sessionHasFeature = (s: Session, name: string): boolean => s._features.includes(name);
 
+export const sessionSyncCodec = (s: Session, codec: string): void => {
+  if (/^avc1/i.test(codec)) s._profile = 'atlas-h264';
+  else if (/^(hvc1|hev1)/i.test(codec)) s._profile = 'atlas-hevc';
+};
+
 export const sessionOnOpen = (
   s: Session, auth: string, caps: ClientCaps, now: number, vp?: ClientViewport,
 ): ClientHelloMsg => {

@@ -5,6 +5,7 @@ import { getLatestLayout, getTile, type LayoutState, type WindowFrame } from './
 import { isValidClientId, randomHex16, type ClientMode, type LayoutMsg, type LayoutTile } from './proto.ts';
 
 export const CLIENT_ID_STORAGE_KEY = 'aq_cid';
+export const WIN_CID_PREFIX = 'aq_cid:';
 export const MAX_PARENT_DEPTH = 16;
 
 export type FanoutTarget = 'auto' | number | null;
@@ -34,28 +35,64 @@ export interface SimpleStorage {
   setItem(key: string, value: string): void;
 }
 
-export function getOrCreateClientId(storage?: SimpleStorage | null): string {
+export interface NameCarrier {
+  name?: string;
+}
+
+export function getOrCreateClientId(
+  storage?: SimpleStorage | null,
+  winObj?: NameCarrier | null,
+): string {
   let st = storage;
   if (st === undefined) {
     try { st = typeof sessionStorage !== 'undefined' ? sessionStorage : null; } catch { st = null; }
   }
-  if (st) {
-    try {
-      const existing = st.getItem(CLIENT_ID_STORAGE_KEY);
-      if (existing && isValidClientId(existing)) return existing;
-    } catch {}
+  let win = winObj;
+  if (win === undefined) {
+    try { win = typeof globalThis !== 'undefined' && 'window' in globalThis ? (globalThis as any).window : null; } catch { win = null; }
   }
+
+  let stored = '';
+  if (st) {
+    try { stored = st.getItem(CLIENT_ID_STORAGE_KEY) || ''; } catch {}
+  }
+
+  let rawName = '';
+  if (win) {
+    try { rawName = typeof win.name === 'string' ? win.name : ''; } catch {}
+  }
+  const nameCid = rawName.startsWith(WIN_CID_PREFIX) ? rawName.slice(WIN_CID_PREFIX.length) : '';
+
+  if (isValidClientId(stored) && nameCid === stored) return stored;
+
+  if (isValidClientId(nameCid)) {
+    if (st) {
+      try { st.setItem(CLIENT_ID_STORAGE_KEY, nameCid); } catch {}
+    }
+    return nameCid;
+  }
+
   const cid = randomHex16();
   if (st) {
     try { st.setItem(CLIENT_ID_STORAGE_KEY, cid); } catch {}
   }
+  if (win) {
+    try { win.name = WIN_CID_PREFIX + cid; } catch {}
+  }
   return cid;
 }
 
-export function buildWindowLaunchUrl(origin: string, pathname: string, token: string, win: 'auto' | number): string {
+export function buildWindowLaunchUrl(
+  origin: string,
+  pathname: string,
+  token: string,
+  win: 'auto' | number,
+  mse = false,
+): string {
   const parts: string[] = [];
   if (token) parts.push('token=' + encodeURIComponent(token));
   parts.push('win=' + win);
+  if (mse) parts.push('mse=1');
   return origin + pathname + '#' + parts.join('&');
 }
 
@@ -66,22 +103,28 @@ export function buildCleanHash(win: 'auto' | number | null, mse = false): string
   return parts.length ? '#' + parts.join('&') : '';
 }
 
-export function isDescendantOf(
+export function getAncestorDepth(
   wins: ReadonlyMap<number, Pick<WindowFrame, 'parentWinId'>>,
   candidateId: number,
   ancestorId: number,
-): boolean {
-  if (candidateId === ancestorId || candidateId <= 0 || ancestorId <= 0) return false;
+): number {
+  if (candidateId === ancestorId || candidateId <= 0 || ancestorId <= 0) return -1;
   const seen = new Set<number>([candidateId]);
   let cur = wins.get(candidateId)?.parentWinId ?? 0;
-  for (let depth = 0; depth < MAX_PARENT_DEPTH && cur > 0; depth++) {
-    if (cur === ancestorId) return true;
-    if (seen.has(cur)) return false;
+  for (let depth = 1; depth <= MAX_PARENT_DEPTH && cur > 0; depth++) {
+    if (cur === ancestorId) return depth;
+    if (seen.has(cur)) return -1;
     seen.add(cur);
     cur = wins.get(cur)?.parentWinId ?? 0;
   }
-  return false;
+  return -1;
 }
+
+export const isDescendantOf = (
+  wins: ReadonlyMap<number, Pick<WindowFrame, 'parentWinId'>>,
+  candidateId: number,
+  ancestorId: number,
+): boolean => getAncestorDepth(wins, candidateId, ancestorId) > 0;
 
 export const isTileEvicted = (tile: Pick<LayoutTile, 'streamId' | 'w' | 'h'> | null | undefined): boolean =>
   !!tile && (tile.streamId === 0 || tile.w < 1 || tile.h < 1);
@@ -148,17 +191,35 @@ export function fanoutOnLayout(
   const prevActive = getFanoutActiveWinId(s);
   const wasLoading = s.status === 'loading';
   const tileOf = (id: number) => msg.tiles.find((t) => t.winId === id);
+  const addedSet = new Set(added);
+  const prevMsg = lay._eps.length >= 2 ? lay._eps[lay._eps.length - 2] : null;
+  let prevTilesMap: Map<number, Pick<WindowFrame, 'parentWinId'>> | null = null;
+  if (prevMsg) {
+    prevTilesMap = new Map();
+    for (const pt of prevMsg.tiles) prevTilesMap.set(pt.winId, pt);
+  }
+
+  const pushNewDescendants = (pId: number, includeReparented: boolean) => {
+    const found: [number, number][] = [];
+    for (const t of msg.tiles) {
+      const cid = t.winId;
+      if (cid === pId || s.modalStack.includes(cid)) continue;
+      const depth = getAncestorDepth(lay._wins, cid, pId);
+      if (depth <= 0) continue;
+      if (addedSet.has(cid) || (includeReparented && prevTilesMap !== null && !isDescendantOf(prevTilesMap, cid, pId))) {
+        found.push([cid, depth]);
+      }
+    }
+    found.sort((a, b) => a[1] - b[1]);
+    for (const [cid] of found) s.modalStack.push(cid);
+  };
 
   const bindClaim = (chosenId: number): FanoutLayoutResult => {
     s.pinnedWinId = chosenId;
     s.modalStack = [];
     s.status = 'active';
     s.awaitLaunch = false;
-    for (const cid of added) {
-      if (cid !== chosenId && !s.modalStack.includes(cid) && isDescendantOf(lay._wins, cid, chosenId)) {
-        s.modalStack.push(cid);
-      }
-    }
+    pushNewDescendants(chosenId, false);
     const activeWinId = s.modalStack.length ? s.modalStack[s.modalStack.length - 1] : chosenId;
     s.evicted = isTileEvicted(tileOf(activeWinId));
     return {
@@ -208,11 +269,7 @@ export function fanoutOnLayout(
 
   s.status = 'active';
   s.modalStack = s.modalStack.filter((id) => id !== pId && lay._wins.has(id));
-  for (const cid of added) {
-    if (cid !== pId && !s.modalStack.includes(cid) && isDescendantOf(lay._wins, cid, pId)) {
-      s.modalStack.push(cid);
-    }
-  }
+  pushNewDescendants(pId, true);
 
   const activeWinId = s.modalStack.length ? s.modalStack[s.modalStack.length - 1] : pId;
   s.evicted = isTileEvicted(tileOf(activeWinId));

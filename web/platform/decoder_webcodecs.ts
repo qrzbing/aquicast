@@ -16,10 +16,11 @@ export interface DecoderPool {
 
 interface Dec { _s: LayoutStream; _dec: VideoDecoder | null; _cfg: Uint8Array | null; _wk: boolean; }
 
-const VD = globalThis.VideoDecoder;
+const getVD = () => globalThis.VideoDecoder;
 const cfg = (codec: string): VideoDecoderConfig => ({ codec, optimizeForLatency: true });
 
 export async function detectProfiles(): Promise<string[] | null> {
+  const VD = getVD();
   if (!VD) return null;
   try { if (!(await VD.isConfigSupported(cfg('avc1.42001e'))).supported) return null; } catch { return null; }
   const out: string[] = [];
@@ -46,8 +47,12 @@ export class WebCodecsDecoderPool implements DecoderPool {
     const close = (d: Dec) => { try { d._dec?.close(); } catch {} };
     const init = (d: Dec) => {
       close(d); d._dec = null; d._wk = true;
+      const VD = getVD();
       if (!VD) return;
-      const v = new VD({ output: (f) => (alive(d) ? onF(d._s.id, f, f.timestamp) : f.close()), error: () => recover(d, 'err') });
+      const v = new VD({
+        output: (f) => (alive(d) && d._dec === v ? onF(d._s.id, f, f.timestamp) : f.close()),
+        error: () => { if (alive(d) && d._dec === v) recover(d, 'err'); },
+      });
       try { v.configure(cfg(d._s.codec)); d._dec = v; return; } catch {}
       v.close();
     };
@@ -60,7 +65,7 @@ export class WebCodecsDecoderPool implements DecoderPool {
         for (const s of streams) {
           let d = decs.get(s.id);
           const o = d?._s;
-          if (!o || s.codec !== o.codec || s.w !== o.w || s.h !== o.h) {
+          if (!o || s.codec !== o.codec || s.w !== o.w || s.h !== o.h || s.fps !== o.fps) {
             if (!d) decs.set(s.id, d = { _s: s } as Dec);
             else d._s = s, d._cfg = null;
             init(d);

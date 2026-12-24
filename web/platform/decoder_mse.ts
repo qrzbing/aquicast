@@ -127,9 +127,9 @@ export class MseDecoderPool {
         try {
           const sb = d._sb = ms.addSourceBuffer(MS.isTypeSupported(m1) ? m1 : mc(d._s.codec));
           try { sb.mode = 'segments'; } catch {}
-          ae(sb, 'error', () => recover(d, 'err'));
+          ae(sb, 'error', () => { if (alive(d) && d._sb === sb) recover(d, 'err'); });
           ae(sb, 'updateend', () => {
-            if (!alive(d) || !d._sb) return;
+            if (!alive(d) || d._sb !== sb) return;
             if (d._tr) { d._tr = false; try { if (!d._sb.buffered.length) d._wk = true, onK(d._s.id, 'trim'); } catch {} }
             sched(d); pump(d);
           });
@@ -169,8 +169,8 @@ export class MseDecoderPool {
       v.style.cssText = 'position:fixed;inset:0;width:1px;height:1px;opacity:0;pointer-events:none';
       document.body.append(v);
       const ms = d._ms = new MS(); d._v = v;
-      v.onloadeddata = v.oncanplay = () => sched(d);
-      v.onerror = () => recover(d, 'err');
+      v.onloadeddata = v.oncanplay = () => { if (alive(d) && d._v === v) sched(d); };
+      v.onerror = () => { if (alive(d) && d._v === v) recover(d, 'err'); };
       const arm = () => {
         const rv = (v as any).requestVideoFrameCallback;
         if (rv) rv.call(v, (_: number, m: { mediaTime: number }) => alive(d) && d._v === v && (emit(d, m.mediaTime), arm()));
@@ -186,7 +186,7 @@ export class MseDecoderPool {
         for (const s of streams) {
           let d = decs.get(s.id);
           const o = d?._s;
-          if (!o || s.codec !== o.codec || s.w !== o.w || s.h !== o.h) {
+          if (!o || s.codec !== o.codec || s.w !== o.w || s.h !== o.h || s.fps !== o.fps) {
             d ? (d._s = s, d._sps = d._pps = null) : decs.set(s.id, d = { _s: s, _pts: 0, _rf: 0, _q: [], _tm: [] } as unknown as MseDec);
             init(d);
           }

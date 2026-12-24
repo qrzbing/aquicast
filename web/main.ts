@@ -21,7 +21,8 @@ import {
 } from './core/proto.ts';
 import {
   createSession, sessionBeginConnect, sessionHasFeature, sessionOnClose, sessionOnControl,
-  sessionOnOpen, sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionRoll, sessionTick,
+  sessionOnOpen, sessionRecordFrame, sessionReportQueue, sessionRequestKeyframe, sessionRoll,
+  sessionSyncCodec, sessionTick,
 } from './core/session.ts';
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
@@ -42,7 +43,7 @@ const sess = createSession(), lay = createLayoutState();
 const colsMap = new Map<number, HTMLDivElement>();
 const tabMap = new Map<number, HTMLDivElement>();
 
-const cid = getOrCreateClientId();
+const cid = getOrCreateClientId(undefined, W);
 const initFrag = parseLaunchFragment(L.hash);
 const forceMse = /(?:^|[?#&])mse=1(?:$|[&#])/.test(L.search + L.hash);
 const hashMse = /(?:^|[#&])mse=1(?:$|[&#])/.test(L.hash);
@@ -113,13 +114,13 @@ const notify = (msg: string, kind: '' | 'ok' | 'er' = '', ms = 2500) => {
 };
 
 const popOutWin = (win: 'auto' | number) => {
-  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, win);
+  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, win, forceMse);
   const w = W.open(url, '_blank', 'popup,width=1280,height=800');
   if (!w) notify('Popup blocked — allow popups or copy Auto-Window URL', 'er', 3500);
 };
 
 const copyAutoWinUrl = async () => {
-  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, 'auto');
+  const url = buildWindowLaunchUrl(L.origin, L.pathname, tok, 'auto', forceMse);
   let copied = false;
   if (W.isSecureContext && nav.clipboard?.writeText) {
     try { await nav.clipboard.writeText(url); copied = true; } catch {}
@@ -187,7 +188,7 @@ const createLauncherPanel = (root: HTMLElement, isDrawer: boolean) => {
         if (fanout.mode === 'window') {
           fanoutMarkAwaitLaunch(fanout, true);
           clearTimeout(awaitTm);
-          awaitTm = setTimeout(() => fanoutMarkAwaitLaunch(fanout, false), 15000);
+          awaitTm = setTimeout(() => fanoutMarkAwaitLaunch(fanout, false), 30000);
         }
         send({ t: 'app_launch', instId: a.instId, appKey: a.appKey });
         syncLaunchers();
@@ -446,12 +447,15 @@ const switchToHub = () => {
 const resumeEvicted = () => {
   const id = getFanoutActiveWinId(fanout);
   if (id == null) return;
+  (D.activeElement as HTMLElement | null)?.blur?.();
   wc(id, 'focus', { focused: true });
   lastVpKey = '';
   flushVp();
   focusIme();
 };
-on(evEl, 'click', resumeEvicted);
+on(evEl, 'pointerdown', (e: Event) => { e.stopPropagation(); });
+on(evEl, 'pointerup', (e: Event) => { e.stopPropagation(); });
+on(evEl, 'click', (e: Event) => { pd(e); e.stopPropagation(); resumeEvicted(); });
 
 const focWin = (winId: number) => {
   if (!lay._wins.has(winId)) return;
@@ -573,6 +577,11 @@ const connect = () => {
         if (lay._wins.size) focusIme();
         schedVp(50);
       } else if (msg.t === 'layout') {
+        if (msg.streams.length) {
+          const prevP = sess._profile;
+          sessionSyncCodec(sess, msg.streams[0].codec);
+          if (sess._profile !== prevP) hud();
+        }
         const v = vp(), prevN = lay._wins.size, prevVis = visKey(v), prevFid = activeWinId();
         const added = commitLayout(lay, msg, v);
         const fRes = fanoutOnLayout(fanout, lay, msg, added);

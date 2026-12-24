@@ -3,16 +3,22 @@
 [English](README.md) | 简体中文 | [Oronix](https://github.com/qrzbing/oronix)
 
 > [!NOTE]
-> Aquicast 当前处于**实验性阶段**。协议 v1（含向后兼容的 v1.1 扩展）与多窗浏览器串流已与 [Oronix](https://github.com/qrzbing/oronix) 全链路跑通，部分边缘场景（如无风扇长时间温控表现、iPadOS Safari `ManagedMediaSource` 实测细节等）仍在持续打磨。
+> Aquicast 当前处于**实验性阶段**。协议 v1（含向后兼容的 v1.1 / v1.2 扩展）、Niri 滚动列工作台与 1-to-N 多浏览器 / VR 空间窗口扇出已与 [Oronix](https://github.com/qrzbing/oronix) 全链路跑通，部分边缘场景（如无风扇长时间温控表现、iPadOS Safari `ManagedMediaSource` 实测细节等）仍在持续打磨。
 
-Aquicast 是面向 Oronix 的轻量级、发射端无关的**逐窗空间工作台与传输协议**。它通过单条 WebSocket 连接将 Linux Wayland 应用窗口串流至 **Niri 风格横向滚动列** WebGL2 网页工作台，在空闲时严格保持 **0 FPS / 0 kbps**，并让不同解码后端共享同一套极简线协议规范（[spec/aquicast-v1.md](spec/aquicast-v1.md)）。
+Aquicast 是面向 Oronix 的轻量级、发射端无关的**逐窗空间工作台与传输协议**。它通过 WebSocket 将 Linux Wayland 应用窗口串流至 **Niri 风格横向滚动列** WebGL2 工作台（Hub）或 **1..4 个独立单窗空间面板**（适配 Quest / PICO / Apple Vision Pro / Android XR 悬浮多窗，以及 PC 双屏与 PC+平板联屏），在空闲时严格保持 **0 FPS / 0 kbps**，并让不同解码后端共享同一套极简线协议规范（[spec/aquicast-v1.md](spec/aquicast-v1.md)）。
 
-Web 客户端**零运行时第三方依赖**，经 `esbuild` 编译为单个自包含 HTML 文件（[web/dist/index.html](web/dist/index.html)，原始约 44.9 KB / gzip 约 20.2 KB，硬上限 `<= 48 KiB` 原始 / `<= 20 KiB` gzip），并配套按协议大版本隔离的 SHA-256 清单（[web/dist/web-v1.json](web/dist/web-v1.json)）供 Oronix 按需拉取缓存。
+Web 客户端**零运行时第三方依赖**，经 `esbuild` 编译为单个自包含 HTML 文件（[web/dist/index.html](web/dist/index.html)，原始约 58.5 KB / gzip 约 24.5 KB），并配套按协议大版本隔离的 SHA-256 清单（[web/dist/web-v1.json](web/dist/web-v1.json)）供 Oronix 按需拉取缓存。
 
 ---
 
 ## 主要特性
 
+- **1-to-N 多浏览器与 VR 空间窗口扇出（`v1.2`，`"fanout"`）**
+  - 支持 **1..4 个并发浏览器窗口**共享单路硬件编码流，通过 `sessionStorage` + `window.name`（`aq_cid`）实现每标签页独立会话标识（同标签刷新仅以 `4003` 替换自身，弹窗/复制标签自动生成新 `clientId` 不误踢 Hub，旧版无 `clientId` 客户端仍兼容单端抢占；第 5 个窗口返回 `4004 max_clients` 明确提示卡且禁止死循环重连）。
+  - 支持 **独立单窗模式**（`#token=<32-hex>&win=<id>` 或 `#token=<32-hex>&win=auto`，加载后立即剥离 `#token=` 同时保留 `#win=` 与 `mse=1`）：隐藏 Niri 标签栏与 `1|2` 按钮，画布 100% 铺满视口并缩为紧凑空间顶栏（`●`、标题、`Switch` / 返回 Hub、`Lock`、`Paste`、`Copy`、`IME`、`×`）；`win=auto` 优先自动认领首个未占窗（`layout.tiles[].claimed !== true`）或展示选窗/启动应用面板；固定窗关闭后展示三按钮恢复卡（`Pick another window` / `Launch App` / `Close tab`）。
+  - Hub（`workspace`）模式为每个标签新增 **`↗` 一键弹窗**，并在顶栏/抽屉提供 **`+Win`** 与 **Copy Auto-Window URL**，在头显或双屏环境下免重输 32 位令牌一键拆窗摆放。
+  - 自动维护 **`parentWinId` 模态子窗栈**（完整支持 Wayland `CB_OPEN → CB_PARENT` 两步迟到父窗、嵌套孙窗与 Portal `zenity` / `kdialog` 文件框）：在独立单窗触发打开/保存对话框时自动接管同一块空间面板（提示 `Dialog for <父窗>`），对话框关闭后无感切回父窗。
+  - 当并发可见窗超过 4 槽上限被挤出（`streamId === 0`）时，严格保留最后一帧 `<canvas>` 快照并在全画布叠加可点击恢复胶囊（`Slot limit (4/4) · Click to resume`），吞噬误点并点击即晋升重排。
 - **Niri 风格横向滚动工作台与动态视口（`v1.1`）**
   - 将串流窗口组织为横向滚动列，支持单列（`100%`）与双列（`50% / 50%`）一键切换（`1|2`）、顶栏窗口标签与关闭按钮、`Alt+[` / `Alt+]` 键盘切焦以及 `Alt+滚轮`（或在标签栏直接滚轮）横向滚动列。
   - 动态上报浏览器视口逻辑尺寸、`devicePixelRatio`、当前列模式与可见窗口列表（`viewport` 消息，缩放 `200 ms` / 滚动与切列 `50 ms` 去抖并去重），让发射端按实际窗口布局动态适配编码画布分辨率。
@@ -44,25 +50,27 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
         │                                                       │
         │                                                       ▼
         │                                       WebGL2 图集渲染器（0.5 px UV 内缩）
-        │                                       └─► Niri 横向滚动列工作台（每 winId 独立 <canvas>）
+        │                                       ├─► Hub 模式：Niri 横向滚动列（每 winId 独立 <canvas>）
+        │                                       └─► 单窗模式（#win=auto|<id>）：空间单窗 + 模态子窗栈
         │
-        └─► JSON 控制面（v1.0 14 条基础消息 + v1.1 动态视口 / 应用启动器 / Pointer Lock 扩展）
-                ├─ 发射端 → 客户端：server_hello、layout（Mode 3 裁剪）、win_meta、app_list、app_launch_ack、clipboard、pong、error
-                └─ 客户端 → 发射端：client_hello、viewport、win_ctrl（resize/focus/close/ptr_lock）、keyframe_req、
-                                    pointer（abs/rel/touch）、wheel、key、ime、clipboard、app_list_req、app_launch、ping
+        └─► JSON 控制面（v1.0 14 条基础消息 + v1.1/v1.2 动态视口 / 启动器 / Pointer Lock / 图片剪贴板 / Fan-Out 扩展）
+                ├─ 发射端 → 客户端：server_hello、layout（Mode 3 裁剪 + claimed）、win_meta、app_list、app_launch_ack、
+                │                   clipboard、clipboard_img、pong、error（4001..4004）
+                └─ 客户端 → 发射端：client_hello（clientId/mode/pinWinId）、viewport（mode/visible）、win_ctrl（resize/focus/close/ptr_lock）、
+                                    keyframe_req、pointer（abs/rel/touch）、wheel、key、ime、clipboard、app_list_req、app_launch、ping
 ```
 
 ### 目录结构
 
 | 路径 | 说明 |
 | :--- | :--- |
-| [spec/aquicast-v1.md](spec/aquicast-v1.md) | 冻结版 Aquicast v1 线协议规范（24 字节大端视频帧头、14 条 v1.0 控制消息，以及向后兼容的 v1.1 `viewport`、Mode 3 离屏裁剪、`launcher` 与 `pointer-lock` 扩展） |
+| [spec/aquicast-v1.md](spec/aquicast-v1.md) | 冻结版 Aquicast v1 线协议规范（24 字节大端视频帧头、14 条 v1.0 控制消息，以及向后兼容的 v1.1 / v1.2 `viewport`、Mode 3 离屏裁剪、`launcher`、`pointer-lock`、`file-drop`、`image-clipboard` 与 `fanout` 扩展） |
 | [spec/vectors/vectors.json](spec/vectors/vectors.json) | 跨端共享黄金测试向量（帧头编解码、UV 内缩数学、Token 解析与 CSWSH Origin 校验），由 TypeScript（`web/`）与 Java（Oronix）双端共同校验 |
-| [web/core/](web/core/) | 零 DOM 纯 TypeScript 核心逻辑：[proto.ts](web/core/proto.ts)（协议编解码与严格校验）、[layout.ts](web/core/layout.ts)（Niri 列布局、Mode 3 裁剪与 `ptsUs → epoch` 环表）、[input_map.ts](web/core/input_map.ts)（evdev/按键/滚轮/contain 坐标映射）与 [session.ts](web/core/session.ts)（握手、保活与统计） |
-| [web/platform/](web/platform/) | 浏览器平台适配层：[decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts)、[decoder_mse.ts](web/platform/decoder_mse.ts)（内置单帧 fMP4 封装器 + `ManagedMediaSource`/`MediaSource` 解码池）、[renderer_webgl2.ts](web/platform/renderer_webgl2.ts) 与 [dom_input.ts](web/platform/dom_input.ts)（Pointer Lock 状态机、键鼠/触控/IME/剪贴板） |
-| [web/main.ts](web/main.ts) 与 [web/template.html](web/template.html) | 单页工作台控制器、顶栏状态遥测、标签条、应用启动抽屉与极简 CSS 外壳 |
-| [web/build.sh](web/build.sh) | 可复现 `esbuild` 打包脚本，强制校验 `48 KiB` 原始 / `20 KiB` gzip 体积上限并生成 [web/dist/index.html](web/dist/index.html) 与 [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/](web/test/) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件（[core.test.ts](web/test/core.test.ts)、[ime.test.ts](web/test/ime.test.ts)、[drop_clip.test.ts](web/test/drop_clip.test.ts)），覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池、Pointer Lock、中文 IME、文件拖放与双向图片剪贴板（29 项测试） |
+| [web/core/](web/core/) | 零 DOM 纯 TypeScript 核心逻辑：[proto.ts](web/core/proto.ts)（协议编解码与严格校验）、[layout.ts](web/core/layout.ts)（Niri 列布局、Mode 3 裁剪与 `ptsUs → epoch` 环表）、[fanout.ts](web/core/fanout.ts)（每标签 `clientId`、`win=auto` 认领、`parentWinId` 子窗栈与 4/4 挤出状态）、[input_map.ts](web/core/input_map.ts)（evdev/按键/滚轮/contain 坐标映射）与 [session.ts](web/core/session.ts)（握手、保活与统计） |
+| [web/platform/](web/platform/) | 浏览器平台适配层：[decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts)、[decoder_mse.ts](web/platform/decoder_mse.ts)（内置单帧 fMP4 封装器 + `ManagedMediaSource`/`MediaSource` 解码池）、[renderer_webgl2.ts](web/platform/renderer_webgl2.ts) 与 [dom_input.ts](web/platform/dom_input.ts)（Pointer Lock 状态机、键鼠/触控/IME/文件拖放/剪贴板） |
+| [web/main.ts](web/main.ts) 与 [web/template.html](web/template.html) | 单页 Hub 与独立单窗控制器、顶栏状态遥测、带 `↗` 弹窗的标签条、应用启动抽屉、窗口切换器与极简 CSS 外壳 |
+| [web/build.sh](web/build.sh) | 可复现 `esbuild` 打包脚本，输出原始/gzip 体积信息并生成 [web/dist/index.html](web/dist/index.html) 与 [web/dist/web-v1.json](web/dist/web-v1.json) |
+| [web/test/](web/test/) | 基于 Node.js 原生测试框架（`node --test`）的单元测试套件（[core.test.ts](web/test/core.test.ts)、[ime.test.ts](web/test/ime.test.ts)、[drop_clip.test.ts](web/test/drop_clip.test.ts)、[fanout.test.ts](web/test/fanout.test.ts)），覆盖协议向量、Niri 布局/裁剪、输入映射、会话状态机、fMP4/MSE 解码池、Pointer Lock、中文 IME、文件拖放、双向图片剪贴板与 v1.2 VR 1-to-N 扇出（41 项测试） |
 | [tools/bench_ws.py](tools/bench_ws.py) | 零依赖 Python 3 WebSocket 连通探测与帧率/延迟/空闲 0 FPS 基准压测工具 |
 
 ---
@@ -80,7 +88,9 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
 
 | 控件 / 快捷键 | 功能 |
 | :--- | :--- |
-| 顶栏 `1\|2` | 切换 Niri 单列（`100%`）与双列（`50% / 50%`）布局 |
+| 标签 `↗` / 顶栏 `+Win` | 将指定窗口弹出为独立 `#win=<id>` 空间浮窗，或一键新开/复制 `#win=auto` 自动认领窗链接 |
+| 单窗顶栏 `Switch` | 切换绑定其他已打开窗口、启动应用或切回 Niri Hub（`workspace` 模式） |
+| 顶栏 `1\|2` | 切换 Niri 单列（`100%`）与双列（`50% / 50%`）布局（Hub 模式） |
 | 顶栏 `+` | 打开白名单远程应用启动器抽屉 |
 | 顶栏 `Lock` / `Locked` | 手动获取或释放当前焦点窗口的浏览器 Pointer Lock（仅当客体请求指针锁时显示） |
 | `Esc`（Pointer Lock 锁定态） | 释放浏览器鼠标锁定，并自动抬起所有锁定期间按住的鼠标键与键盘键 |
@@ -100,11 +110,11 @@ Oronix / Aquicast 发射端（HTTP + 单条 RFC 6455 WebSocket，128-bit #token 
 ### 构建与测试命令
 
 ```bash
-# 1. 运行全部单元测试（24 项：黄金向量、Niri 布局、输入映射、会话、MSE/fMP4、Pointer Lock 与中文 IME）
+# 1. 运行全部单元测试（41 项：黄金向量、Niri 布局、输入映射、会话、MSE/fMP4、Pointer Lock、中文 IME、文件拖放、图片剪贴板与 VR 扇出）
 cd web
 npm test
 
-# 2. 打包单文件 HTML 并同步更新 web/dist/web-v1.json（自动校验 48 KiB / 20 KiB 体积上限）
+# 2. 打包单文件 HTML 并同步更新 web/dist/web-v1.json
 ./build.sh
 
 # 3. 可选：通过命令行对运行中的 Aquicast 发射端做连通与帧率/空闲基准探测
@@ -119,19 +129,19 @@ Oronix 会按协议大版本（`protocolMajor: 1`）从 [web/dist/web-v1.json](w
 
 ## 安全说明
 
-- **令牌仅经 URL Fragment 传递**：会话令牌只通过 `#token=<32-hex>` 传入，页面加载后立即经 `history.replaceState` 从地址栏抹除，并放入 WebSocket 首帧 `client_hello.auth` 提交（绝不进入查询参数或服务端访问日志）。
-- **防跨站 WebSocket 劫持（CSWSH）**：发射端须严格拒绝重复 `Origin`、`"null"` 来源及跨源握手（`isAllowedCastWsOrigin`）。
+- **令牌仅经 URL Fragment 传递**：会话令牌只通过 `#token=<32-hex>`（或 `#token=<32-hex>&win=auto|<id>`）传入，页面加载后立即经 `history.replaceState` 从地址栏抹除（仅保留非敏感的 `#win=` / `mse=1` 参数）、仅驻留内存，并放入 WebSocket 首帧 `client_hello.auth` 或 HTTP 侧信道 `Authorization: Bearer` 头提交（绝不进入查询参数、`localStorage` 或服务端访问日志）。
+- **防跨站 WebSocket 劫持（CSWSH）**：发射端须严格拒绝重复 `Origin`、`"null"` 来源及跨源 WebSocket/HTTP 侧信道请求（`isAllowedCastWsOrigin`）。
 - **明文局域网 HTTP 风险**：非 HTTPS 的局域网 / USB 网络共享直连模式以明文传输画面与键鼠输入，请仅在可信本地网络下临时启用；日常优先使用 USB `adb forward`（`127.0.0.1`）或 HTTPS 反代。
-- **剪贴板边界**：仅同步纯 UTF-8 剪贴板文本（上限 `256 KiB`），绝不桥接 Wayland `zwp_primary_selection_v1`。
+- **剪贴板边界**：仅同步纯 UTF-8 文本（上限 `256 KiB`）与光栅图片（经同源 `/clip/image`，上限 `16 MiB`），绝不桥接 Wayland `zwp_primary_selection_v1`。
 
 ---
 
 ## 已知限制
 
 - **音频**：Aquicast v1 暂不经网络传输音频，音频继续保留在宿主机侧（例如 Oronix AAudio）。
-- **多端并发**：Aquicast v1 遵循单活跃客户端策略（新认证客户端以关闭码 `4003` 顶替旧会话）；多面板 XR 扇出将在后续版本演进。
+- **多端扇出上限**：最多支持 **4 个并发浏览器窗口**（超限返回 `4004 max_clients`）共享单路硬件编码器与最多 **4 个活跃可见图集槽**（其余窗口离屏驻留，点击即按 MRU 晋升）；开启 4K 且同时可见窗 `>= 3` 时强制执行 `3840×2160@30fps` VPU/温控护栏。
 - **浏览器 Pointer Lock 平台差异**：Chromium 在按 `Esc` 释放 Pointer Lock 后存在约 1.25 秒的平台重锁冷却期；不支持 `requestPointerLock` 的浏览器（如 iOS/iPadOS Safari）会自动隐藏锁鼠控件并维持绝对指针坐标模式。
-- **明文 HTTP MSE 编码**：非安全上下文降级至 `MSE` 时统一使用基线 `atlas-h264`（`avc1.640033`），不启用 HEVC。
+- **明文 HTTP MSE 编码**：非安全上下文降级至 `MSE` 时（或并发扇出中存在仅支持 H.264 的窗口时）统一使用基线 `atlas-h264`（`avc1.640033`），不启用 HEVC。
 
 ---
 

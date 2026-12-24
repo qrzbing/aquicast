@@ -3,6 +3,34 @@
 All notable changes to Aquicast are documented in this file.
 Entries are grouped under both Chinese and English into four categories (omitting empty sections): `新增功能 / Added`, `优化改进 / Improved`, `Bug 修复 / Fixed`, and `破坏性变更 / Breaking Changes`.
 
+## v1.2.0 (2026-12-24)
+
+### 中文
+
+#### 新增功能
+- **v1.2 多浏览器与 VR 空间窗口 1-to-N 扇出（`"fanout"`）**（保持 `"v": 1` 与 24 字节二进制视频头零破坏向后兼容）：
+  - 在 [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.7 规范 `"fanout"` 能力、`client_hello` 可选字段（`clientId`、`mode`、`pinWinId`）、`layout.tiles[].claimed`、`viewport.mode`、WS 关闭码 `4003`（同 `clientId` 替换 / 旧无 `clientId` 单端抢占）与 `4004`（`max_clients`，4 并发槽位满拒绝且禁止客户端死循环重连）、异构 Codec 交集降级、MRU 4 槽并集与 4K+`|V|>=3` `30fps` 热墙护栏
+  - **独立单窗空间模式（`#token=<32-hex>&win=auto|<id>`）**：新增零 DOM 状态机 [web/core/fanout.ts](web/core/fanout.ts)；页面加载与 `hashchange` 立即经 `history.replaceState` 剥离 `#token=` 同时保留 `#win=` 与 `mse=1`；隐藏 Niri 标签条与 `1|2` 按钮、画布 100% 铺满并展示紧凑空间顶栏（`●`、窗口标题、`Dialog for <父窗>` 徽标、`Switch` 切窗/返回 Hub、`Lock`、`Paste`/`Copy`、`IME`、`×`），单窗模式下禁用 `Alt+[/]` 与 `Alt+滚轮` 防止误触
+  - **Hub 一键拆窗与 `win=auto` 自动认领**：Niri 工作台标签新增 **`↗` Pop-out** 按钮，顶栏/抽屉提供 **`+Win`** 与 **Copy Auto-Window URL**（保留 `mse=1` 标记）；`win=auto` 自动认领首个 `claimed !== true` 窗口，全被认领或 0 窗时展示 Pick Window / Launch App 面板并在启动新应用后 30 s 内自动归属；固定窗关闭展示 `Window closed` 三按钮恢复卡（`Pick another window` / `Launch App` / `Close tab`）
+  - **`parentWinId` 模态子窗栈与 4/4 槽位恢复**：支持原生 Wayland 两步迟到父窗（`CB_OPEN` → `CB_PARENT`）、嵌套孙窗按拓扑深度压栈及 Portal `zenity`/`kdialog` 逻辑父窗吸附，关闭子窗无感切回父窗；目标窗被 4 槽 MRU 挤出（`streamId === 0`）时严格保留最后一帧 `<canvas>` 快照并叠加全画布点击恢复层（`Slot limit (4/4) · Click to resume`，吞噬盲点不误传给 Linux 应用）
+  - **每标签独立会话标识与 `4004` 友好恢复**：`getOrCreateClientId` 将 `sessionStorage['aq_cid']` 与 `window.name` 双绑定，确保 `window.open(..., '_blank')` 与复制标签页自动铸造新 `clientId` 绝不误踢 Hub，而同标签刷新保持原 `clientId`；收到 `4004` 时停止自动重连并展示手动 `Retry` 恢复卡
+
+#### 优化改进
+- **解码池 `fps` 变更重建、HUD 实时同步与构建脚本调整**：`WebCodecsDecoderPool` 与 `MseDecoderPool` 纳入 `s.fps !== o.fps` 触发平滑重建（适配 4K `60fps ↔ 30fps` 护栏切换）并增加过时异步回调守卫；服务端动态降级 HEVC → H.264 时顶栏 HUD 同步更新 `profile`；因 Aquicast 已彻底移出 Oronix APK，[web/build.sh](web/build.sh) 移除原 `48 KiB / 20 KiB` 硬上限退出门禁（保留体积日志输出）；新增 [web/test/fanout.test.ts](web/test/fanout.test.ts)，Node 单元测试增至 **41 项**，[web/dist/index.html](web/dist/index.html) 实产 **58,493 B 原始 / 24,539 B gzip**，[web/dist/web-v1.json](web/dist/web-v1.json) 升级至 `v1.2.0`（`protocolMajor: 1`）
+
+### English
+
+#### Added
+- **v1.2 1-to-N multi-browser & VR spatial window fan-out (`"fanout"`)** (strictly backward-compatible on `"v": 1` with unchanged 24-byte binary video header):
+  - Documented `"fanout"` in [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.7: optional `client_hello` (`clientId`, `mode`, `pinWinId`), `layout.tiles[].claimed`, `viewport.mode`, WS close codes `4003` (same-`clientId` replacement vs. legacy full preemption) and `4004` (`max_clients`, fatal with no reconnect loop), heterogeneous codec intersection, MRU 4-slot union, and the `3840×2160@30fps` thermal guardrail at 4K `|V| >= 3`
+  - **Independent single-window spatial mode (`#token=<32-hex>&win=auto|<id>`)**: added pure-TS state machine [web/core/fanout.ts](web/core/fanout.ts); strips `#token=` immediately via `history.replaceState` on load and `hashchange` while preserving `#win=` and `mse=1`; hides Niri tabs and `1|2` controls, fills 100% of the viewport with a compact spatial top bar (`●`, title, `Dialog for <parent>` badge, `Switch` / Hub return, `Lock`, `Paste`/`Copy`, `IME`, `×`), and disables `Alt+[/]` / `Alt+Wheel` Niri navigation in single-window mode
+  - **Hub pop-out & `win=auto` auto-claiming**: added per-tab **`↗` Pop-out** buttons plus **`+Win`** and **Copy Auto-Window URL** (preserving `mse=1`); `win=auto` claims the first `claimed !== true` tile or shows a Pick Window / Launch App card (auto-claiming newly launched windows within 30 s); closed pinned windows show a 3-action `Window closed` card (`Pick another window` / `Launch App` / `Close tab`)
+  - **`parentWinId` modal child stack & 4/4 eviction recovery**: handles both immediate and two-step (`CB_OPEN` → `CB_PARENT`) native Wayland modals, depth-sorted grandchildren, and Portal `zenity`/`kdialog` dialogs, seamlessly restoring the parent on close; evicted windows (`streamId === 0`) preserve their last `<canvas>` snapshot beneath a click-swallowing `Slot limit (4/4) · Click to resume` overlay
+  - **Per-tab `clientId` isolation & fatal `4004` card**: paired `sessionStorage['aq_cid']` with `window.name` so `window.open(..., '_blank')` and Duplicate Tab always mint distinct `clientId`s without kicking the Hub while same-tab reloads preserve identity; `4004` halts reconnect loops and presents a manual `Retry` card
+
+#### Improved
+- **Decoder `fps`-change reset, HUD profile sync & bundler update**: added `s.fps !== o.fps` reset checks and stale async callback guards to `WebCodecsDecoderPool` and `MseDecoderPool` (covering 4K `60 ↔ 30 fps` guardrail transitions), synced HUD `sess._profile` on mid-stream codec downgrade, removed the hard `48 KiB / 20 KiB` cap failure in [web/build.sh](web/build.sh) (keeping size logging now that Aquicast ships outside the Oronix APK), and added [web/test/fanout.test.ts](web/test/fanout.test.ts) growing `node --test` coverage to **41 tests** (`58,493 B raw / 24,539 B gzip`, [web/dist/web-v1.json](web/dist/web-v1.json) bumped to `v1.2.0`, `protocolMajor: 1`)
+
 ## v1.1.2 (2026-12-24)
 
 ### 中文

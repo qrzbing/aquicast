@@ -49,7 +49,7 @@ const send = (m?: ControlMessage | null) => { if (m && ws?.readyState === 1) ws.
 const wc = (winId: number, op: 'focus' | 'close', x?: object) => send({ t: 'win_ctrl', winId, op, ...x } as ControlMessage);
 const isOk = () => sess._state === 'connected';
 const hasVp = () => sessionHasFeature(sess, 'viewport') || sessionHasFeature(sess, 'active-set');
-const hasLauncher = () => sessionHasFeature(sess, 'launcher');
+const hasLauncher = () => sessionHasFeature(sess, 'launcher') || appList != null;
 const draw = (t: LayoutTile, r = colsMap.get(t.winId)) =>
   r && t.streamId > 0 && t.w > 0 && t.h > 0 && renderTile(t.streamId, t, r.firstChild as HTMLCanvasElement);
 
@@ -323,7 +323,8 @@ const connect = () => {
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
       } else if (msg.t === 'app_list') {
-        appList = msg;
+        if (appList && appList.enabled !== msg.enabled) launchMsg = '', launchOk = null;
+        appList = msg; appReq = true;
         syncLaunchers();
         if (!drEl.hidden) drPanel._foc();
       } else if (msg.t === 'app_launch_ack') {

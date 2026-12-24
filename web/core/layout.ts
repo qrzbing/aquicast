@@ -57,7 +57,7 @@ export function resolveLayoutForFrame(s: LayoutState, sid: number, ptsUs: number
 export const getTile = (s: LayoutState, id: number): LayoutTile | undefined => last(s)?.tiles.find((t) => t.winId === id);
 
 export const getEffectiveCols = (s: LayoutState, vp: Viewport): ColumnMode =>
-  s._cols === 2 && vp.w >= DUAL_COL_MIN_W && s._order.length > 1 ? 2 : 1;
+  s._cols === 2 && vp.w >= DUAL_COL_MIN_W && vp.w * 10 >= vp.h * 11 && s._order.length >= 2 ? 2 : 1;
 
 export const clampScroll = (s: LayoutState, vp: Viewport): number => {
   const maxIdx = Math.max(0, s._order.length - getEffectiveCols(s, vp));
@@ -162,17 +162,10 @@ export function commitLayout(s: LayoutState, msg: LayoutMsg, vp: Viewport): numb
     focusWindow(s, target, vp);
   } else {
     clampScroll(s, vp);
-    const srvFoc = ts.find((t) => t.focused)?.winId ?? null;
-    if (srvFoc != null) {
-      s._focusedId = srvFoc;
-    } else if (s._focusedId == null || !W.has(s._focusedId)) {
-      const vis = getVisibleWinIds(s, vp);
-      const fb = vis[vis.length - 1] ?? s._order[0] ?? null;
-      s._focusedId = fb;
-      if (fb != null) W.get(fb)!.focused = true;
-    } else {
-      W.get(s._focusedId)!.focused = true;
+    if (s._focusedId == null || !W.has(s._focusedId)) {
+      s._focusedId = ts.find((t) => t.focused)?.winId ?? getVisibleWinIds(s, vp).at(-1) ?? s._order[0] ?? null;
     }
+    W.forEach((f) => (f.focused = f.winId === s._focusedId));
   }
   return added;
 }

@@ -165,7 +165,12 @@ test('proto v1.1: viewport, launcher messages, client_hello vw/vh/dpr, and Mode 
       t: 'app_list', enabled: true, reason: '',
       apps: [{ instId: 'debian', instName: 'Debian', appKey: 'foot', name: 'Foot Terminal' }],
     },
-    { t: 'app_list', enabled: false, reason: 'disabled_in_settings', apps: [] },
+    {
+      t: 'app_list', enabled: true,
+      apps: [{ instId: 'debian', instName: 'Debian', appKey: 'foot', name: 'Foot Terminal' }],
+    },
+    { t: 'app_list', enabled: false, reason: 'lan_disabled', apps: [] },
+    { t: 'app_list', enabled: false, apps: [] },
     { t: 'app_launch', instId: 'debian', appKey: 'foot' },
     { t: 'app_launch_ack', instId: 'debian', appKey: 'foot', ok: true, msg: '' },
     { t: 'app_launch_ack', instId: 'debian', appKey: 'bad', ok: false, msg: 'not_allowlisted' },
@@ -198,6 +203,8 @@ test('proto v1.1: viewport, launcher messages, client_hello vw/vh/dpr, and Mode 
   }), null);
   assert.equal(validateControlMessage({ t: 'app_list', enabled: true, reason: '', apps: [{ instId: 'a' }] }), null);
   assert.equal(validateControlMessage({ t: 'app_list', enabled: true, reason: '', apps: 'not-array' }), null);
+  assert.equal(validateControlMessage({ t: 'app_list', enabled: true, reason: 123, apps: [] }), null);
+  assert.equal(validateControlMessage({ t: 'app_list', enabled: false, reason: null, apps: [] }), null);
   assert.equal(parseServerMessage(JSON.stringify({ t: 'app_list', enabled: true, reason: '' })), null);
   assert.equal(validateControlMessage({ t: 'app_launch', instId: 'debian' }), null);
   assert.equal(validateControlMessage({ t: 'app_launch_ack', instId: 'debian', appKey: 'foot', ok: 'yes', msg: '' }), null);
@@ -383,6 +390,73 @@ test('layout: 6+ windows with Mode 3 culled tiles preserve metadata and navigati
   assert.equal(getOrderedWindows(lay).length, 0);
   assert.deepEqual(getVisibleWinIds(lay, vp), []);
   assert.equal(getFocusedWinId(lay), null);
+});
+
+test('layout: dual-column orientation threshold matches CastAtlasLogic (portrait 820x1180 -> 1-col, landscape 1200x900 -> 2-col)', () => {
+  const lay = createLayoutState();
+  const landscape = { w: 1200, h: 900 };
+  const portraitTablet = { w: 820, h: 1180 };
+  const square = { w: 1000, h: 1000 };
+  const minRatioLandscape = { w: 1100, h: 1000 };
+  const narrowLandscape = { w: 700, h: 500 };
+
+  applyLayout(lay, makeLayout(1, [makeTile(10, 1, false), makeTile(20, 1, true)]), landscape);
+  assert.equal(setColumnMode(lay, 2, landscape), 2);
+  assert.deepEqual(getVisibleWinIds(lay, landscape), [10, 20]);
+
+  // Portrait tablet (w >= 720, but w*10 < h*11) stays 1-col
+  assert.equal(getEffectiveCols(lay, portraitTablet), 1);
+  assert.equal(scrollToWindow(lay, 20, portraitTablet), true);
+  assert.deepEqual(getVisibleWinIds(lay, portraitTablet), [20]);
+
+  // Square (1.0 < 1.1) stays 1-col; exact 1.1 threshold enables 2-col; narrow (< 720) stays 1-col
+  assert.equal(getEffectiveCols(lay, square), 1);
+  assert.equal(getEffectiveCols(lay, minRatioLandscape), 2);
+  assert.equal(getEffectiveCols(lay, narrowLandscape), 1);
+  assert.equal(getEffectiveCols(lay, landscape), 2);
+});
+
+test('layout: stale in-flight layout does not hijack local focus away from focused column', () => {
+  const lay = createLayoutState();
+  const vp = { w: 1440, h: 900 };
+
+  // Open 3 windows with win 10 initially focused (visible [10])
+  applyLayout(lay, makeLayout(1, [makeTile(10, 1, true), makeTile(20, 0, false), makeTile(30, 0, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 10);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [10]);
+
+  // User locally focuses column 20 (win 10 is now offscreen)
+  assert.equal(focusWindow(lay, 20, vp), true);
+  assert.equal(getFocusedWinId(lay), 20);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [20]);
+
+  // Earlier in-flight server layout arrives with stale focused:true on offscreen win 10
+  applyLayout(lay, makeLayout(2, [makeTile(10, 0, true), makeTile(20, 1, false), makeTile(30, 0, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 20);
+  assert.equal(lay._wins.get(20)?.focused, true);
+  assert.equal(lay._wins.get(10)?.focused, false);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [20]);
+
+  // Newly added column 40 takes focus even while server still reports win 10 focused;
+  // subsequent stale layout with win 10 focused must not pull focus away from 40
+  applyLayout(lay, makeLayout(3, [makeTile(10, 0, true), makeTile(20, 0, false), makeTile(30, 0, false), makeTile(40, 1, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 40);
+  assert.deepEqual(getVisibleWinIds(lay, vp), [40]);
+  applyLayout(lay, makeLayout(4, [makeTile(10, 0, true), makeTile(20, 0, false), makeTile(30, 0, false), makeTile(40, 1, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 40);
+  assert.equal(lay._wins.get(40)?.focused, true);
+  assert.equal(lay._wins.get(10)?.focused, false);
+
+  // When locally focused window 40 is actually closed, adopt server's focused window (10)
+  applyLayout(lay, makeLayout(5, [makeTile(10, 1, true), makeTile(30, 0, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 10);
+  assert.equal(lay._wins.get(10)?.focused, true);
+  assert.equal(lay._wins.get(30)?.focused, false);
+
+  // When focused window 10 closes and no tile has focused:true, fall back to visible window (30)
+  applyLayout(lay, makeLayout(6, [makeTile(30, 1, false)]), vp);
+  assert.equal(getFocusedWinId(lay), 30);
+  assert.equal(lay._wins.get(30)?.focused, true);
 });
 
 // ---------------------------------------------------------------------------

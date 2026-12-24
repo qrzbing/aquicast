@@ -43,7 +43,7 @@ export interface PingMsg { t: 'ping'; t0: number; }
 export interface PongMsg { t: 'pong'; t0: number; serverUs?: number; stats?: PongStats; }
 export interface ViewportMsg { t: 'viewport'; w: number; h: number; dpr: number; cols: 1 | 2; visible: number[]; }
 export interface AppListReqMsg { t: 'app_list_req'; }
-export interface AppListMsg { t: 'app_list'; enabled: boolean; reason: string; apps: LauncherApp[]; }
+export interface AppListMsg { t: 'app_list'; enabled: boolean; reason?: string; apps: LauncherApp[]; }
 export interface AppLaunchMsg { t: 'app_launch'; instId: string; appKey: string; }
 export interface AppLaunchAckMsg { t: 'app_launch_ack'; instId: string; appKey: string; ok: boolean; msg: string; }
 export type ControlMessage =
@@ -151,7 +151,7 @@ const ALL_SPECS: Record<string, string> = {
   pong: 't0:n',
   viewport: 'w:n h:n dpr:n cols:n visible:N',
   app_list_req: '',
-  app_list: 'enabled:b reason:s',
+  app_list: 'enabled:b',
   app_launch: 'instId:s appKey:s',
   app_launch_ack: 'instId:s appKey:s ok:b msg:s',
 };
@@ -175,6 +175,7 @@ export function validateControlMessage(raw: unknown): ControlMessage | null {
     !raw.tiles.every((t) => hasShape(t, TILE_SPEC) && (t as any).streamId >= 0)
   )) return null;
   if (raw.t === 'app_list' && (
+    (raw.reason !== undefined && typeof raw.reason !== 'string') ||
     !Array.isArray(raw.apps) || !raw.apps.every((a) => hasShape(a, APP_SPEC))
   )) return null;
   if (raw.t === 'win_meta' && (

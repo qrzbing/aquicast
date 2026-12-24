@@ -273,7 +273,8 @@ Aquicast v1.1 preserves `"v": 1` and the **24-byte binary video header unchanged
       ]
     }
     ```
-    - When `enabled` is `false`, `reason` carries an optional human-readable explanation and `apps` is `[]`.
+    - `reason` (`string`, optional): may be omitted or `""` when `enabled` is `true`. When `enabled` is `false`, `reason` carries an optional explanation (e.g. `"lan_disabled"`) and `apps` is `[]`.
+    - Emitters MAY push an updated `app_list` live whenever launcher availability changes so clients immediately unlock or update the app list without reconnecting.
 18. **`app_launch`** (Client → Emitter)
     ```json
     {"t": "app_launch", "instId": "debian", "appKey": "foot"}

@@ -145,6 +145,10 @@ addB('Key', showAuth);
 on(D, 'fullscreenchange', () => setKeyboardLock(tog(bFull, 'on', !!fs())));
 on(D, 'visibilitychange', () => { D.hidden ? releaseAllKeys() : isOk() && dec?.recoverAll('vis'); });
 on(W, 'resize', () => { if (lay._wins.size === 1 || vp().w < 720) arr(true); });
+on(W, 'hashchange', () => {
+  const t = parseTokenFragment(L.hash);
+  if (t) tok = t, history.replaceState(null, '', L.pathname + L.search), connect();
+});
 on(fm, 'submit', (e: Event) => { pd(e); tok = at.value.trim(); at.value = ''; connect(); });
 
 setInterval(() => {

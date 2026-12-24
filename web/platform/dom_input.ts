@@ -8,7 +8,8 @@ import { getFocusedWinId, getTile, type LayoutState } from '../core/layout.ts';
 import { MAX_CLIPBOARD_BYTES, type ClipboardMsg, type ControlMessage, type PointerOp } from '../core/proto.ts';
 
 const downSet = new Set<number>(), navSwallowed = new Set<string>(), MODS = [1, 4, 8, 64], BTN_MASK = [1, 4, 2, 8, 16];
-const lockedBtns = new Set<number>(), lockDenied = new Set<number>();
+const lockedBtns = new Set<number>(), lockDenied = new Set<number>(), lockFails = new Map<number, number>();
+const LOCK_COOLDOWN_MS = 2000;
 export const D = document, W = window, nav = navigator, noop = () => {};
 export const on = (el: EventTarget, ev: string, fn: (e: any) => void, opt?: AddEventListenerOptions) => el.addEventListener(ev, fn, opt);
 export const tog = (el: Element, c: string, v?: boolean) => el.classList.toggle(c, v);
@@ -26,7 +27,8 @@ const cvElId = (t: EventTarget | null) =>
 let _send: (m: ControlMessage) => void, _lay: LayoutState, _isBlocked: () => boolean = () => false, _onLock: () => void = noop;
 let imeEl: HTMLTextAreaElement, barEl: HTMLElement;
 let vMod = 0, comp = false, cSeq = 0, lastClip = '';
-let lockedWinId = 0, pendingLockWinId = 0, swallowLockPid: number | null = null, lockFallback = false;
+let lockedWinId = 0, pendingLockWinId = 0, swallowLockPid: number | null = null, swallowLockBtn = -1;
+let lockFallback = false, lastUnlockAt = 0;
 
 const fId = () => getFocusedWinId(_lay);
 const syncMods = (z?: boolean) => { if (z) vMod = 0; MODS.forEach((m, i) => tog(barEl.children[i], 'on', !!(vMod & m))); };
@@ -34,22 +36,30 @@ const sendKey = (winId: number, code: number, down: boolean, mods = 0, locked = 
   _send({ t: 'key', winId, code, down, mods, locked, ts });
 const sendClip = (text?: string | null) => text && new Blob([text]).size <= MAX_CLIPBOARD_BYTES && _send({ t: 'clipboard', text, seq: ++cSeq });
 
-const onLockFail = (winId: number) => {
+const onLockFail = (winId: number, unsupported = false) => {
   lockFallback = false;
-  if (lockedWinId !== winId && pendingLockWinId === winId) {
-    lockDenied.add(winId);
-    pendingLockWinId = 0;
-  }
   swallowLockPid = null;
+  swallowLockBtn = -1;
+  if (winId > 0 && lockedWinId !== winId && pendingLockWinId === winId) {
+    pendingLockWinId = 0;
+    if (unsupported) {
+      lockDenied.add(winId);
+    } else if (!(lastUnlockAt > 0 && Date.now() - lastUnlockAt < LOCK_COOLDOWN_MS)) {
+      const n = (lockFails.get(winId) || 0) + 1;
+      lockFails.set(winId, n);
+      if (n >= 2) lockDenied.add(winId);
+    }
+  }
   _onLock();
 };
 
 const reqLock = (cv: HTMLCanvasElement, winId: number) => {
-  if (!cv?.requestPointerLock) { pendingLockWinId = winId; onLockFail(winId); return; }
+  if (!cv?.requestPointerLock) { pendingLockWinId = winId; onLockFail(winId, true); return; }
   pendingLockWinId = winId;
-  const fallback = () => {
-    lockFallback = false;
+  const fallback = (err?: any) => {
     if (lockedWinId === winId) return;
+    if (err?.name === 'SecurityError' || err?.name === 'WrongDocumentError') { onLockFail(winId); return; }
+    lockFallback = false;
     pendingLockWinId = winId;
     try {
       const p2: any = cv.requestPointerLock();
@@ -61,13 +71,15 @@ const reqLock = (cv: HTMLCanvasElement, winId: number) => {
     const p: any = (cv as any).requestPointerLock({ unadjustedMovement: true });
     if (p?.catch) p.catch(fallback);
     else lockFallback = false;
-  } catch { fallback(); }
+  } catch (e) { fallback(e); }
 };
 
 export const getLockedWinId = (): number => lockedWinId;
+export const isPointerLockDenied = (winId: number): boolean => lockDenied.has(winId);
 
 export const requestWinPointerLock = (cv: HTMLCanvasElement, winId: number): void => {
   lockDenied.delete(winId);
+  lockFails.delete(winId);
   reqLock(cv, winId);
 };
 
@@ -76,11 +88,13 @@ export const exitPointerLock = (): void => {
 };
 
 export const clearPointerLockState = (): void => {
-  lockedWinId = pendingLockWinId = 0;
+  lockedWinId = pendingLockWinId = lastUnlockAt = 0;
   swallowLockPid = null;
+  swallowLockBtn = -1;
   lockFallback = false;
   lockedBtns.clear();
   lockDenied.clear();
+  lockFails.clear();
 };
 
 export function syncPointerLock(lay: LayoutState): void {
@@ -91,6 +105,7 @@ export function syncPointerLock(lay: LayoutState): void {
     }
   }
   lockDenied.forEach((id) => { if (!lay._wins.get(id)?.ptrLocked) lockDenied.delete(id); });
+  lockFails.forEach((_, id) => { if (!lay._wins.get(id)?.ptrLocked) lockFails.delete(id); });
 }
 
 export function initInput(
@@ -121,6 +136,7 @@ export function initInput(
     if (nextId === lockedWinId) { _onLock(); return; }
     const prevId = lockedWinId;
     if (prevId > 0) {
+      lastUnlockAt = Date.now();
       lockedBtns.forEach((btn) => send({ t: 'pointer', winId: prevId, op: 'up', btn, src: 'mouse', ts: 0 }));
       lockedBtns.clear();
       releaseAllKeys();
@@ -129,6 +145,7 @@ export function initInput(
     lockedWinId = nextId;
     if (nextId > 0) {
       lockDenied.delete(nextId);
+      lockFails.delete(nextId);
       send({ t: 'win_ctrl', winId: nextId, op: 'ptr_lock', ptrLocked: true });
     }
     _onLock();
@@ -136,10 +153,23 @@ export function initInput(
 
   on(D, 'pointerlockerror', () => {
     if (lockFallback) return;
-    if (pendingLockWinId > 0) { lockDenied.add(pendingLockWinId); pendingLockWinId = 0; }
-    swallowLockPid = null;
-    _onLock();
+    onLockFail(pendingLockWinId);
   });
+
+  const syncLockedBtns = (winId: number, buttons: number, pid: number, ts: number) => {
+    if (swallowLockPid === pid && swallowLockBtn >= 0 && !(buttons & BTN_MASK[swallowLockBtn])) {
+      swallowLockPid = null;
+      swallowLockBtn = -1;
+    }
+    for (let i = 0; i < 5; i++) {
+      if (swallowLockPid === pid && i === swallowLockBtn) continue;
+      const b = mapPointerButton(i), dn = !!(buttons & BTN_MASK[i]);
+      if (b && dn !== lockedBtns.has(b)) {
+        dn ? lockedBtns.add(b) : lockedBtns.delete(b);
+        send({ t: 'pointer', winId, op: dn ? 'down' : 'up', btn: b, src: 'mouse', ts });
+      }
+    }
+  };
 
   const ptr = (e: PointerEvent) => {
     const id = cvId(e);
@@ -149,45 +179,46 @@ export function initInput(
     const curLock = lockedWinId;
     if (curLock > 0 && !touch) {
       if (lv) return;
-      if (k === 'cancel') { if (swallowLockPid === pid) swallowLockPid = null; return; }
-      if (op === 'down') swallowLockPid = null;
-      if (swallowLockPid === pid && op === 'up') { swallowLockPid = null; return; }
+      if (k === 'cancel') { if (swallowLockPid === pid) swallowLockPid = null, swallowLockBtn = -1; return; }
+      if (op === 'down') swallowLockPid = null, swallowLockBtn = -1;
+      if (swallowLockPid === pid && op === 'up' && (swallowLockBtn < 0 || e.button === swallowLockBtn)) {
+        swallowLockPid = null;
+        swallowLockBtn = -1;
+        if (typeof e.buttons === 'number') syncLockedBtns(curLock, e.buttons, pid, ets(e));
+        return;
+      }
       if (op === 'move') {
         const dx = e.movementX || 0, dy = e.movementY || 0;
         if (dx || dy) send({ t: 'pointer', winId: curLock, op: 'rel', dx, dy, src: 'mouse', ts: ets(e) });
-        if (e.button >= 0 && e.buttons > 0 && swallowLockPid !== pid) {
-          const b = mapPointerButton(e.button);
-          if (b) {
-            const dn = !!(e.buttons & BTN_MASK[e.button]);
-            if (dn !== lockedBtns.has(b)) {
-              dn ? lockedBtns.add(b) : lockedBtns.delete(b);
-              send({ t: 'pointer', winId: curLock, op: dn ? 'down' : 'up', btn: b, src: 'mouse', ts: ets(e) });
-            }
-          }
-        }
+        if (typeof e.buttons === 'number') syncLockedBtns(curLock, e.buttons, pid, ets(e));
         return;
       }
       if (op === 'down' || op === 'up') {
         pd(e);
         const b = mapPointerButton(e.button);
         if (b) {
-          op === 'down' ? lockedBtns.add(b) : lockedBtns.delete(b);
-          send({ t: 'pointer', winId: curLock, op, btn: b, src: 'mouse', ts: ets(e) });
+          const dn = op === 'down';
+          if (dn !== lockedBtns.has(b)) {
+            dn ? lockedBtns.add(b) : lockedBtns.delete(b);
+            send({ t: 'pointer', winId: curLock, op, btn: b, src: 'mouse', ts: ets(e) });
+          }
         }
+        if (op === 'up' && typeof e.buttons === 'number') syncLockedBtns(curLock, e.buttons, pid, ets(e));
         return;
       }
     }
     if (!curLock) {
       if (swallowLockPid === pid) {
-        if (op === 'up' || k === 'cancel') { swallowLockPid = null; return; }
+        if (op === 'up' || k === 'cancel') { swallowLockPid = null; swallowLockBtn = -1; return; }
         if (op === 'move') return;
-        if (op === 'down') swallowLockPid = null;
+        if (op === 'down') swallowLockPid = null, swallowLockBtn = -1;
       }
       if (op === 'down' && !touch && !isBlocked()) {
         const frame = lay._wins.get(id);
         if (frame?.ptrLocked && frame.streamId > 0 && !lockDenied.has(id) && typeof (e.target as HTMLCanvasElement).requestPointerLock === 'function') {
           pd(e); (D.activeElement as HTMLElement | null)?.blur?.(); foc(id);
           swallowLockPid = pid;
+          swallowLockBtn = e.button;
           reqLock(e.target as HTMLCanvasElement, id);
           return;
         }

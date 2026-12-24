@@ -18,9 +18,9 @@ import {
 import { MseDecoderPool } from './platform/decoder_mse.ts';
 import { detectProfiles, WebCodecsDecoderPool, type DecoderPool } from './platform/decoder_webcodecs.ts';
 import {
-  btn, clearPointerLockState, copyClipboard, D, exitPointerLock, getLockedWinId, initInput, mk,
-  nav, noop, on, onRemoteClipboard, pasteClipboard, pd, releaseAllKeys, requestWinPointerLock,
-  setKeyboardLock, syncPointerLock, tog, tx, W,
+  btn, clearPointerLockState, copyClipboard, D, exitPointerLock, getLockedWinId, initInput,
+  isPointerLockDenied, mk, nav, noop, on, onRemoteClipboard, pasteClipboard, pd, releaseAllKeys,
+  requestWinPointerLock, setKeyboardLock, syncPointerLock, tog, tx, W,
 } from './platform/dom_input.ts';
 import { removeStreamTex, renderTile, uploadFrame, type FrameSource } from './platform/renderer_webgl2.ts';
 
@@ -168,7 +168,8 @@ const syncLaunchers = () => { if (!emEl.hidden) emPanel._upd(); if (!drEl.hidden
 const syncLockUi = () => {
   syncPointerLock(lay);
   const fid = getFocusedWinId(lay), ff = fid != null ? lay._wins.get(fid) : undefined;
-  const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0;
+  const cv = fid != null ? (colsMap.get(fid)?.firstChild as HTMLCanvasElement | null) : null;
+  const want = isOk() && !!ff?.ptrLocked && ff.streamId > 0 && typeof cv?.requestPointerLock === 'function';
   const isLocked = fid != null && getLockedWinId() === fid;
   bLock.hidden = !want;
   if (want) {
@@ -177,7 +178,7 @@ const syncLockUi = () => {
     tog(bLock, 'warn', !isLocked);
     bLock.title = isLocked ? 'Mouse locked (Esc to release)' : 'Click to lock mouse (Esc to release)';
   }
-  plEl.hidden = !(want && !isLocked && !isInputBlocked());
+  plEl.hidden = !(want && !isLocked && !isPointerLockDenied(fid!) && !isInputBlocked());
 };
 
 const closeDrawer = () => { drEl.hidden = true; tog(bApp, 'on', false); launchPend = false; drPanel._clr(); syncLockUi(); };

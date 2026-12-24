@@ -1148,16 +1148,21 @@ test('dom_input: Pointer Lock recapture swallow, fallback, rel/buttons/wheel, Es
     col1.append(cv1); wsEl.append(col1);
 
     let reqOpts: any[] = [];
-    let lockMode: 'ok' | 'fallback_ok' | 'deny' = 'fallback_ok';
+    let lockMode: 'ok' | 'fallback_ok' | 'deny' | 'cooldown_sec' = 'fallback_ok';
     cv1.requestPointerLock = (opts?: any) => {
       reqOpts.push(opts);
       if (lockMode === 'fallback_ok' && opts?.unadjustedMovement) {
         // Simulate browser rejecting unadjustedMovement (and firing pointerlockerror before fallback!)
         fakeDoc.dispatchEvent({ type: 'pointerlockerror' });
-        return Promise.reject(new Error('NotSupportedError'));
+        return Promise.reject(Object.assign(new Error('not supported'), { name: 'NotSupportedError' }));
+      }
+      if (lockMode === 'cooldown_sec') {
+        // Simulate Chromium 1.25s post-Esc SecurityError + pointerlockerror
+        fakeDoc.dispatchEvent({ type: 'pointerlockerror' });
+        return Promise.reject(Object.assign(new Error('The user has exited the lock before this request was completed.'), { name: 'SecurityError' }));
       }
       if (lockMode === 'deny') {
-        return Promise.reject(new Error('SecurityError'));
+        return Promise.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
       }
       fakeDoc.pointerLockElement = cv1;
       fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
@@ -1256,18 +1261,107 @@ test('dom_input: Pointer Lock recapture swallow, fallback, rel/buttons/wheel, Es
     ]);
     assert.deepEqual(sent.at(-1), { t: 'win_ctrl', winId: 1, op: 'ptr_lock', ptrLocked: false });
 
-    // 6. Denied pointer lock adds winId to lockDenied so subsequent clicks fall through as absolute events
-    sent.length = 0;
-    lockMode = 'deny';
-    firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(dom.getLockedWinId(), 0);
-    // Next click is NOT swallowed -> sends normal absolute pointer down with x, y
-    firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1, clientX: 320, clientY: 240, timeStamp: 200 });
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].op, 'down');
-    assert.equal(sent[0].x, 320);
-    assert.equal(sent[0].y, 240);
+    // 6. Chromium 1.25s post-Esc cooldown SecurityError MUST NOT poison lockDenied or trigger pointless retry!
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    try {
+      // Simulate Esc unlock at fakeNow, then click twice inside 2000ms cooldown window
+      lockMode = 'ok';
+      dom.requestWinPointerLock(cv1, 1);
+      assert.equal(dom.getLockedWinId(), 1);
+      fakeDoc.pointerLockElement = null;
+      fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+      assert.equal(dom.getLockedWinId(), 0);
+
+      sent.length = 0;
+      reqOpts.length = 0;
+      lockMode = 'cooldown_sec';
+      fakeNow += 300;
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(dom.getLockedWinId(), 0);
+      assert.equal(dom.isPointerLockDenied(1), false);
+      assert.equal(reqOpts.length, 1); // SecurityError skips pointless unadjustedMovement fallback retry!
+      // Failure immediately clears swallowLockPid so pointer events never hang
+      firePtr('pointermove', { pointerId: 1, button: -1, buttons: 0, clientX: 200, clientY: 150 });
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].op, 'move');
+      firePtr('pointerup', { pointerId: 1, button: 0, buttons: 0 });
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].op, 'up');
+
+      // Second impatient click still inside cooldown (<2000ms) STILL does NOT poison lockDenied
+      fakeNow += 400;
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(dom.isPointerLockDenied(1), false);
+
+      // Once cooldown clears (>1.25s), clicking <canvas> re-locks cleanly!
+      fakeNow += 1000;
+      sent.length = 0;
+      lockMode = 'ok';
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(dom.getLockedWinId(), 1);
+      assert.equal(sent.at(-1)?.op, 'ptr_lock');
+      assert.equal(sent.at(-1)?.ptrLocked, true);
+
+      // 6b. Chorded buttons during recapture click: hold Left (recapture), press Right, release Left, release Right!
+      sent.length = 0;
+      firePtr('pointermove', { pointerId: 1, button: 2, buttons: 3, movementX: 4, movementY: -1, timeStamp: 150 });
+      assert.deepEqual(sent, [
+        { t: 'pointer', winId: 1, op: 'rel', dx: 4, dy: -1, src: 'mouse', ts: 150 },
+        { t: 'pointer', winId: 1, op: 'down', btn: 273, src: 'mouse', ts: 150 },
+      ]);
+      // Release Left (swallowed recapture btn) while holding Right -> Left up swallowed, Right remains down!
+      sent.length = 0;
+      firePtr('pointermove', { pointerId: 1, button: 0, buttons: 2, movementX: 0, movementY: 0, timeStamp: 155 });
+      assert.equal(sent.length, 0);
+      // Release Right -> Right up delivered cleanly, zero stuck buttons!
+      firePtr('pointerup', { pointerId: 1, button: 2, buttons: 0, timeStamp: 160 });
+      assert.deepEqual(sent, [{ t: 'pointer', winId: 1, op: 'up', btn: 273, src: 'mouse', ts: 160 }]);
+
+      // Simultaneous chorded release via pointerup { buttons: 0 } flushes missed chorded buttons
+      sent.length = 0;
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1, timeStamp: 170 });
+      firePtr('pointermove', { pointerId: 1, button: -1, buttons: 3, movementX: 1, movementY: 0, timeStamp: 171 });
+      assert.deepEqual(sent, [
+        { t: 'pointer', winId: 1, op: 'down', btn: 272, src: 'mouse', ts: 170 },
+        { t: 'pointer', winId: 1, op: 'rel', dx: 1, dy: 0, src: 'mouse', ts: 171 },
+        { t: 'pointer', winId: 1, op: 'down', btn: 273, src: 'mouse', ts: 171 },
+      ]);
+      sent.length = 0;
+      firePtr('pointerup', { pointerId: 1, button: 2, buttons: 0, timeStamp: 175 });
+      assert.deepEqual(sent, [
+        { t: 'pointer', winId: 1, op: 'up', btn: 273, src: 'mouse', ts: 175 },
+        { t: 'pointer', winId: 1, op: 'up', btn: 272, src: 'mouse', ts: 175 },
+      ]);
+
+      // 6c. Outside cooldown (>2000ms), 2 consecutive non-cooldown failures poison lockDenied -> absolute fallback!
+      fakeDoc.pointerLockElement = null;
+      fakeDoc.dispatchEvent({ type: 'pointerlockchange' });
+      fakeNow += 2500;
+      sent.length = 0;
+      lockMode = 'deny';
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(dom.getLockedWinId(), 0);
+      assert.equal(dom.isPointerLockDenied(1), false); // 1st failure does not poison yet
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1 });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(dom.getLockedWinId(), 0);
+      assert.equal(dom.isPointerLockDenied(1), true); // 2nd consecutive non-cooldown failure enters fallback
+      // Next click is NOT swallowed -> sends normal absolute pointer down with x, y
+      sent.length = 0;
+      firePtr('pointerdown', { pointerId: 1, button: 0, buttons: 1, clientX: 320, clientY: 240, timeStamp: 200 });
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].op, 'down');
+      assert.equal(sent[0].x, 320);
+      assert.equal(sent[0].y, 240);
+    } finally {
+      Date.now = realNow;
+    }
 
     // 7. requestWinPointerLock clears lockDenied and succeeds when allowed again
     sent.length = 0;

@@ -3,22 +3,22 @@
 English | [简体中文](README_zh.md) | [Oronix](https://github.com/qrzbing/oronix)
 
 > [!NOTE]
-> Aquicast is currently **experimental**. Protocol v1 (with backward-compatible v1.1 & v1.2 extensions), Niri scrolling columns, and 1-to-N multi-browser / VR spatial window fan-out work end-to-end with [Oronix](https://github.com/qrzbing/oronix), while edge cases (such as long fanless thermal runs and iPadOS Safari `ManagedMediaSource` field testing) are still being refined.
+> Aquicast is currently **experimental**. Protocol v1 (with backward-compatible v1.1 / v1.2 / v1.3 extensions), Hyprland-style numbered multi-workspaces (`1..9`), Niri scrolling columns, and 1-to-N multi-browser / VR spatial fan-out work end-to-end with [Oronix](https://github.com/qrzbing/oronix), while edge cases (such as long fanless thermal runs and iPadOS Safari `ManagedMediaSource` field testing) are still being refined.
 
-Aquicast is Oronix's lightweight, emitter-agnostic **per-window spatial workspace & wire protocol**. It streams individual Linux Wayland application windows over WebSocket into either a **Niri-style horizontal scrolling column** WebGL2 Hub or **1..4 independent single-window spatial panels** (for VR headsets such as Quest / PICO / Vision Pro / Android XR, multi-monitor desktops, and PC + tablet setups), keeping idle windows at **0 FPS / 0 kbps** while sharing one minimal wire contract ([spec/aquicast-v1.md](spec/aquicast-v1.md)) across decoding backends.
+Aquicast is Oronix's lightweight, emitter-agnostic **per-window spatial workspace & wire protocol**. It streams individual Linux Wayland application windows over WebSocket into **1..4 concurrent Hyprland-style numbered browser workspaces (`WS 1..9`)** — each running its own isolated Niri horizontal scrolling columns (for VR headsets such as Quest / PICO / Vision Pro / Android XR, multi-monitor desktops, and PC + tablet setups) — keeping idle windows and empty workspaces at **0 FPS / 0 kbps** while sharing one minimal wire contract ([spec/aquicast-v1.md](spec/aquicast-v1.md)) across decoding backends.
 
-The web client has **zero runtime dependencies** and compiles via `esbuild` into a single self-contained HTML bundle ([web/dist/index.html](web/dist/index.html), ~58.5 KB raw / ~24.5 KB gzip) distributed with a protocol-major-versioned SHA-256 manifest ([web/dist/web-v1.json](web/dist/web-v1.json)).
+The web client has **zero runtime dependencies** and compiles via `esbuild` into a single self-contained HTML bundle ([web/dist/index.html](web/dist/index.html), ~58.9 KB raw / ~25.1 KB gzip) distributed with a protocol-major-versioned SHA-256 manifest ([web/dist/web-v1.json](web/dist/web-v1.json)).
 
 ---
 
 ## Features
 
-- **1-to-N multi-browser & VR spatial window fan-out (`v1.2`, `"fanout"`)**
-  - Connects **1..4 concurrent browser windows** to a single hardware encoder with per-tab `sessionStorage` + `window.name` (`aq_cid`) identity isolation (`4003` replaces only the matching `clientId` on reload while legacy clients without `clientId` retain full single-client preemption; a 5th concurrent window receives fatal `4004 max_clients` with a non-looping retry card).
-  - Supports **independent single-window mode** via `#token=<32-hex>&win=<id>` or `#token=<32-hex>&win=auto` (immediately stripping `#token=` via `history.replaceState` while preserving `#win=` and `mse=1`): hides the Niri tab strip and column toggles, fills 100% of the viewport with a compact spatial top bar (`●`, window title, `Switch` / Hub return, `Lock`, `Paste`, `Copy`, `IME`, `×`), auto-claims the first unclaimed window (`layout.tiles[].claimed !== true`) or shows a Pick Window / Launch App card, and renders a 3-action recovery card (`Pick another window` / `Launch App` / `Close tab`) when a pinned window closes.
-  - Hub (`workspace`) mode adds per-tab **`↗` Pop-out** buttons, a **`+Win`** auto-window launcher, and **Copy Auto-Window URL** for effortless multi-panel VR / multi-monitor window placement without re-entering the 32-hex token.
-  - Automatically tracks **`parentWinId` modal child stacks** (including two-step `CB_OPEN` → `CB_PARENT` Wayland modals, nested grandchildren, and Portal `zenity` / `kdialog` file dialogs): modal dialogs open seamlessly inside the parent's spatial window (`Dialog for <parent>`) and pop cleanly back to the parent when closed.
-  - Preserves each window's last rendered `<canvas>` snapshot when evicted past the 4-tile atlas cap (`streamId === 0`), overlaying a full-canvas click-to-resume pill (`Slot limit (4/4) · Click to resume`) that swallows blind clicks and immediately promotes the window back into the active visible union.
+- **Hyprland-style numbered Multi-Workspace & 1-to-N zero-copy fan-out (`v1.3`, `"workspaces"` + `"fanout"`)**
+  - Connects **1..4 concurrent browser windows** to a single hardware encoder, where **each browser window is an independent numbered workspace (`WS 1..9`)**. Opening a new tab with the same URL, clicking **`+WS`**, or using Chrome **Duplicate Tab** (`BroadcastChannel` + `sessionStorage`/`window.name` `aq_cid` & tab-scoped `aq_tok`) automatically assigns the lowest unviewed workspace (e.g., Window 1 → `WS 1`, Window 2 → empty `WS 2`) without duplicating or kicking Window 1 (`4003` replaces only matching `clientId` on reload; a 5th concurrent window receives fatal `4004 max_clients` with a non-looping retry card).
+  - Top bar displays Hyprland Waybar-style numbered workspace pills (**`1` `2` `3` `4`** always visible, `5..9` shown dynamically when active/occupied/peer-viewed, plus **`+WS`**) and browser tab title `[WS N] <title> · Aquicast`. Collaborative viewing is allowed (a subtle green dot indicates another online browser window is viewing that workspace).
+  - Every workspace filters its own `#tabs` and Niri columns (`1|2`), launches apps directly into itself (`app_launch.ws`), inherits parent workspaces for native Wayland modals and Portal `zenity`/`kdialog` file dialogs, moves windows (with modal subtrees) via tab **`→`** / right-click menu or **`↗`** tear-off to a fresh workspace popup, and lets empty workspaces show a direct **Launch App** + **Move window here** panel while sleeping the encoder (`visible: []` → 0 idle power).
+  - Supports **`Alt+Shift+1..9`** to switch workspaces and **`Ctrl+Alt+Shift+1..9`** to move the focused window (matched via `ev.code` with zero conflict with Linux app `Alt+1..9` tabs).
+  - Preserves each window's last rendered `<canvas>` snapshot when evicted past the 4-tile atlas cap (`streamId === 0`), overlaying a per-column click-to-resume pill (`Slot limit (4/4) · Click to resume`) that swallows blind clicks and promotes the window back into the active visible union.
 - **Niri-style scrolling workspace & dynamic viewport (`v1.1`)**
   - Organizes streamed windows into a horizontal scrolling strip with single-column (`100%`) and dual-column (`50% / 50%`) toggle (`1|2`), top-bar tab pills with close buttons, `Alt+[` / `Alt+]` window focus switching, and `Alt+Wheel` (or tab-bar wheel) column scrolling.
   - Dynamically reports browser viewport dimensions, `devicePixelRatio`, column mode, and visible window IDs (`viewport` message, debounced `200 ms` on resize and `50 ms` on scroll/mode changes) so the emitter adapts stream resolution to the active window layout.
@@ -50,27 +50,26 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
         │                                                       │
         │                                                       ▼
         │                                       WebGL2 Atlas Renderer (0.5 px UV-inset)
-        │                                       ├─► Hub Mode: Niri Scrolling Columns (<canvas> per winId)
-        │                                       └─► Single-Window Mode (#win=auto|<id>): Spatial Panel + Modal Stack
+        │                                       └─► Unified Multi-Workspace (#ws=1..9|auto): Filtered Niri Columns per WS
         │
-        └─► JSON Control Plane (v1.0 14 messages + v1.1/v1.2 viewport / launcher / pointer-lock / clipboard_img / fanout)
-                ├─ Emitter → Client : server_hello, layout (Mode 3 culled + claimed), win_meta, app_list, app_launch_ack,
+        └─► JSON Control Plane (v1.0 14 messages + v1.1..v1.3 viewport / launcher / pointer-lock / clipboard_img / fanout / workspaces)
+                ├─ Emitter → Client : server_hello (ws), layout (Mode 3 culled + ws + wsViewers), win_meta, app_list, app_launch_ack,
                 │                     clipboard, clipboard_img, pong, error (4001..4004)
-                └─ Client → Emitter : client_hello (clientId/mode/pinWinId), viewport (mode/visible), win_ctrl (resize/focus/close/ptr_lock),
-                                      keyframe_req, pointer (abs/rel/touch), wheel, key, ime, clipboard, app_list_req, app_launch, ping
+                └─ Client → Emitter : client_hello (clientId/ws), viewport (ws/visible), win_ctrl (resize/focus/close/ptr_lock/move_ws),
+                                      keyframe_req, pointer (abs/rel/touch), wheel, key, ime, clipboard, app_list_req, app_launch (ws), ping
 ```
 
 ### Repository Layout
 
 | Path | Description |
 | :--- | :--- |
-| [spec/aquicast-v1.md](spec/aquicast-v1.md) | Frozen Aquicast v1 wire protocol specification (24-byte big-endian video header, 14 v1.0 control messages, and backward-compatible v1.1 / v1.2 extensions: `viewport`, Mode 3 culling, `launcher`, `pointer-lock`, `file-drop`, `image-clipboard`, and `fanout`) |
+| [spec/aquicast-v1.md](spec/aquicast-v1.md) | Frozen Aquicast v1 wire protocol specification (24-byte big-endian video header, 14 v1.0 control messages, and backward-compatible v1.1..v1.3 extensions: `viewport`, Mode 3 culling, `launcher`, `pointer-lock`, `file-drop`, `image-clipboard`, `fanout`, and `workspaces`) |
 | [spec/vectors/vectors.json](spec/vectors/vectors.json) | Shared golden test vectors (binary header packing, UV-inset math, token parsing, CSWSH Origin rules) verified by both TypeScript (`web/`) and Java (Oronix) |
-| [web/core/](web/core/) | Zero-DOM pure TypeScript logic: [proto.ts](web/core/proto.ts) (wire codec & strict validator), [layout.ts](web/core/layout.ts) (Niri columns, Mode 3 culling, `ptsUs → epoch` ring), [fanout.ts](web/core/fanout.ts) (per-tab `clientId`, `win=auto` claiming, `parentWinId` modal stack, 4/4 eviction state), [input_map.ts](web/core/input_map.ts) (evdev/button/wheel/contain math), and [session.ts](web/core/session.ts) (handshake, keepalive, stats) |
-| [web/platform/](web/platform/) | Browser adapters: [decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts), [decoder_mse.ts](web/platform/decoder_mse.ts) (built-in single-frame fMP4 muxer + `ManagedMediaSource`/`MediaSource` pool), [renderer_webgl2.ts](web/platform/renderer_webgl2.ts), and [dom_input.ts](web/platform/dom_input.ts) (Pointer Lock state machine, mouse/touch/keyboard/IME/file-drop/clipboard) |
-| [web/main.ts](web/main.ts) & [web/template.html](web/template.html) | Single-page Hub & single-window controller, HUD telemetry bar, tab strip with `↗` pop-out, launcher drawer, window switcher, and minimal CSS shell |
+| [web/core/](web/core/) | Zero-DOM pure TypeScript logic: [proto.ts](web/core/proto.ts) (wire codec & strict validator), [layout.ts](web/core/layout.ts) (workspace-filtered Niri columns, per-WS scroll/focus memory, Mode 3 culling, `ptsUs → epoch` ring), [workspace.ts](web/core/workspace.ts) (per-tab `clientId` + `BroadcastChannel` duplicate-tab probe, tab-scoped `aq_tok`, WS pill/peer math, `#ws=` URL builders), [input_map.ts](web/core/input_map.ts) (evdev/button/wheel/contain math), and [session.ts](web/core/session.ts) (handshake, keepalive, stats) |
+| [web/platform/](web/platform/) | Browser adapters: [decoder_webcodecs.ts](web/platform/decoder_webcodecs.ts), [decoder_mse.ts](web/platform/decoder_mse.ts) (built-in single-frame fMP4 muxer + `ManagedMediaSource`/`MediaSource` pool), [renderer_webgl2.ts](web/platform/renderer_webgl2.ts), and [dom_input.ts](web/platform/dom_input.ts) (Pointer Lock state machine, workspace shortcuts, mouse/touch/keyboard/IME/file-drop/clipboard) |
+| [web/main.ts](web/main.ts) & [web/template.html](web/template.html) | Unified multi-workspace controller, Hyprland workspace pill strip (`1..4` + dynamic `5..9` + `+WS`), filtered tab strip (`→` move / `↗` tear-off / `×`), per-column 4/4 resume overlay, launcher drawer, and minimal CSS shell |
 | [web/build.sh](web/build.sh) | Reproducible `esbuild` bundler logging raw/gzip bundle sizes and emitting [web/dist/index.html](web/dist/index.html) + [web/dist/web-v1.json](web/dist/web-v1.json) |
-| [web/test/](web/test/) | Node.js built-in test runner (`node --test`) suites ([core.test.ts](web/test/core.test.ts), [ime.test.ts](web/test/ime.test.ts), [drop_clip.test.ts](web/test/drop_clip.test.ts), [fanout.test.ts](web/test/fanout.test.ts)) covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, Pointer Lock, CJK IME, file drag-drop, bidirectional image clipboard, and v1.2 VR 1-to-N fan-out (41 tests) |
+| [web/test/](web/test/) | Node.js built-in test runner (`node --test`) suites ([core.test.ts](web/test/core.test.ts), [ime.test.ts](web/test/ime.test.ts), [drop_clip.test.ts](web/test/drop_clip.test.ts), [workspace.test.ts](web/test/workspace.test.ts)) covering protocol vectors, Niri layout/culling, input mapping, session lifecycle, fMP4/MSE decoder pool, Pointer Lock, CJK IME, file drag-drop, bidirectional image clipboard, and v1.3 multi-workspace fan-out (39 tests) |
 | [tools/bench_ws.py](tools/bench_ws.py) | Zero-dependency Python 3 WebSocket smoke probe & latency/FPS/idle benchmark CLI |
 
 ---
@@ -88,9 +87,10 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
 
 | Control / Shortcut | Action |
 | :--- | :--- |
-| Tab `↗` / Top bar `+Win` | Pop out a window into an independent `#win=<id>` spatial panel, or open/copy a `#win=auto` auto-claiming browser window |
-| Single-window `Switch` | Pick another open window, launch an app, or switch back to the Niri Hub (`workspace` mode) |
-| Top bar `1\|2` | Toggle between 1-column (`100%`) and 2-column (`50% / 50%`) Niri workspace layout (Hub mode) |
+| Top bar `1` `2` `3` `4`… / `+WS` | Switch this browser window to workspace `1..9`, or pop out a new browser window automatically assigned to the next unviewed workspace (`#ws=auto`) |
+| Tab `→` (or right-click) / `↗` | Move a window (and its modal dialogs) to another workspace `1..9`, or tear it off into a fresh workspace popup |
+| `Alt+Shift+1..9` / `Ctrl+Alt+Shift+1..9` | Switch current browser window to workspace `1..9` / move focused window to workspace `1..9` (zero conflict with Linux app `Alt+1..9` tabs) |
+| Top bar `1\|2` | Toggle between 1-column (`100%`) and 2-column (`50% / 50%`) Niri layout inside the active workspace |
 | Top bar `+` | Open the allowlisted remote app launcher drawer |
 | Top bar `Lock` / `Locked` | Acquire or release browser Pointer Lock on the focused window (shown when the guest requests pointer lock) |
 | `Esc` (while Pointer Locked) | Release browser Pointer Lock and automatically release held locked buttons & keys |
@@ -110,7 +110,7 @@ Oronix / Aquicast Emitter (HTTP + Single RFC 6455 WebSocket, 128-bit #token + Or
 ### Commands
 
 ```bash
-# 1. Run unit tests (41 tests: golden vectors, layout, input, session, MSE/fMP4, Pointer Lock, CJK IME, file drop, image clipboard, VR fan-out)
+# 1. Run unit tests (39 tests: golden vectors, layout, input, session, MSE/fMP4, Pointer Lock, CJK IME, file drop, image clipboard, multi-workspace fan-out)
 cd web
 npm test
 
@@ -129,7 +129,7 @@ Oronix fetches [web/dist/web-v1.json](web/dist/web-v1.json) (`protocolMajor: 1`)
 
 ## Security Notes
 
-- **Fragment-only token handoff**: Session tokens are passed exclusively in the URL fragment (`#token=<32-hex>` or `#token=<32-hex>&win=auto|<id>`), stripped immediately on load via `history.replaceState` (preserving only non-secret `#win=` / `mse=1` parameters), kept strictly in memory, and submitted inside `client_hello.auth` or HTTP side-channel `Authorization: Bearer` headers (never in query strings, `localStorage`, or server access logs).
+- **Fragment-only token handoff**: Session tokens are passed exclusively in the URL fragment (`#token=<32-hex>` or `#token=<32-hex>&ws=auto|<1..9>`), stripped immediately on load via `history.replaceState` (preserving only non-secret `#ws=` / `mse=1` parameters), cached only in tab-scoped `sessionStorage['aq_tok']` (never `localStorage`, query strings, `window.name`, or server access logs, and cleared on `4001` auth failure), and submitted inside `client_hello.auth` or HTTP side-channel `Authorization: Bearer` headers.
 - **CSWSH & Origin enforcement**: Emitters must reject duplicate `Origin` headers, `"null"` origins, and cross-origin WebSocket/HTTP side-channel requests (`isAllowedCastWsOrigin`).
 - **Plain-HTTP LAN warning**: Non-HTTPS LAN / USB tethering mode carries unencrypted video and input over the local network and should only be used on trusted local networks; prefer USB `adb forward` (`127.0.0.1`) or an HTTPS reverse proxy whenever possible.
 - **Clipboard boundary**: Aquicast bridges plain UTF-8 text (`<= 256 KiB`) and raster images (`<= 16 MiB` via same-origin `/clip/image`) only, and never exposes Wayland `zwp_primary_selection_v1`.

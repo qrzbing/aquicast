@@ -3,6 +3,30 @@
 All notable changes to Aquicast are documented in this file.
 Entries are grouped under both Chinese and English into four categories (omitting empty sections): `新增功能 / Added`, `优化改进 / Improved`, `Bug 修复 / Fixed`, and `破坏性变更 / Breaking Changes`.
 
+## v1.3.0 (2026-12-24)
+
+### 中文
+
+#### 新增功能
+- **v1.3 Hyprland 风格统一多工作区模型（`"workspaces"`）**（保持 `"v": 1` 与 24 字节二进制视频头零破坏向后兼容）：
+  - 在 [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.8 规范 `"workspaces"` 能力、`client_hello.ws`（`0` 自动分配 / `1..9` 指定）、`server_hello.ws`、`layout.wsViewers`（含重数用于多浏览器协同查看绿点提示）、`layout.tiles[].ws`、`viewport.ws` 与显式空工作区 `visible: []` 编码器休眠、`app_launch.ws` 目标工作区启动及 `win_ctrl` `op: "move_ws"` 连带模态子窗迁移
+  - **统一纯 Workspace UI（替代旧 Hub / 单窗双轨分叉）**：新增纯逻辑模块 [web/core/workspace.ts](web/core/workspace.ts) 并升级 [web/core/layout.ts](web/core/layout.ts) 按工作区过滤（含每工作区独立滚动/焦点记忆与跨工作区焦点隔离）；顶栏常驻 **`[1] [2] [3] [4]`**（用到 `5..9` 动态显示，协同查看带绿点提示）与 **`[+WS]`**，浏览器标题同步 `[WS N] <标题> · Aquicast`；标签条支持 **`→`**（或右键）移至任意工作区、**`↗`** 撕离至新工作区弹窗（弹窗被拦截不误移窗）与 **`×`** 关闭；空工作区直达「启动应用 / 从其他 WS 移入」面板，每列独立支持 `Slot limit (4/4) · Click to resume` 末帧快照恢复
+  - **工作区快捷键与复制标签页无感隔离**：新增 **`Alt+Shift+1..9`** 切换工作区与 **`Ctrl+Alt+Shift+1..9`** 移动聚焦窗口（按 `ev.code` 匹配避免与 Linux 应用 `Alt+1..9` 冲突，并在 `isBlocked()` 之前清理 `navSwallowed` 防止切入空工作区卡键连发）；新增 100 ms `BroadcastChannel('aq_cid_v1')` 探针与标签级 `sessionStorage['aq_tok']`（`4001` 自动清除，绝不写入 `localStorage`/URL/`window.name`），让 F5 刷新、新开同 URL 标签与 Chrome「复制标签页」均无缝自动进入空闲工作区而不互踢
+
+#### 优化改进
+- **消除冷启编码器反复重建与移窗定格**：`flushVp()` 守卫首份 `layout` 到达并移除 `server_hello` 内的过早 `schedVp(50)` 消除冷启 2–3 次编码器抖动；`onFrame` 按活列 `colsMap.has(t.winId)` 过滤彻底消除 `move_ws` 后同几何 epoch 0-FPS 定格；切入空工作区自动失焦、`Move window here` 立即聚焦并 `flushVp()`、慢唤醒不误弹 `Slot limit (4/4)`；新增 [web/test/workspace.test.ts](web/test/workspace.test.ts)（**39 项** Node 单元测试全绿），[web/dist/index.html](web/dist/index.html) 实产 **58,874 B 原始 / 25,097 B gzip**，[web/dist/web-v1.json](web/dist/web-v1.json) 升级至 `v1.3.0`（`protocolMajor: 1`）
+
+### English
+
+#### Added
+- **v1.3 unified Hyprland-style Multi-Workspace model (`"workspaces"`)** (strictly backward-compatible on `"v": 1` with unchanged 24-byte binary video header):
+  - Documented `"workspaces"` in [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.8: `client_hello.ws` (`0` auto-assign / `1..9` explicit), `server_hello.ws`, `layout.wsViewers` (with multiplicity for collaborative peer-viewer dots), `layout.tiles[].ws`, `viewport.ws` + explicit empty-workspace `visible: []` encoder sleep, `app_launch.ws`, and `win_ctrl` `op: "move_ws"` subtree moves
+  - **Unified pure Workspace UI (replacing the old Hub vs. single-window split)**: added zero-DOM [web/core/workspace.ts](web/core/workspace.ts) and workspace-filtered [web/core/layout.ts](web/core/layout.ts) (with per-workspace scroll/focus memory and cross-workspace focus isolation); top bar always shows **`[1] [2] [3] [4]`** (with dynamic `5..9`, collaborative peer-viewer green dots, and **`[+WS]`**) and updates document title to `[WS N] <title> · Aquicast`; tabs support **`→`** (or right-click) move-to-WS, **`↗`** tear-off popup (gated on popup success), and **`×`** close; empty workspaces show direct **Launch App** + **Move window here** panels, and each column hosts an independent `Slot limit (4/4) · Click to resume` overlay
+  - **Workspace shortcuts & seamless Duplicate-Tab isolation**: added **`Alt+Shift+1..9`** (switch WS) and **`Ctrl+Alt+Shift+1..9`** (move focused window) matched via `ev.code` (avoiding `Alt+1..9` Linux tab conflicts and releasing `navSwallowed` ahead of `isBlocked()` so switching into empty workspaces never sticks keys); added a 100 ms `BroadcastChannel('aq_cid_v1')` duplicate-tab probe and tab-scoped `sessionStorage['aq_tok']` (cleared on `4001`, never in `localStorage`/URL/`window.name`) so reloads, duplicate tabs, and fresh tabs opening the same URL automatically land on distinct workspaces without `4003` preemption
+
+#### Improved
+- **Zero cold-start thrash & zero-FPS move-window fix**: guarded `flushVp()` on initial `layout` arrival and dropped premature `schedVp(50)` in `server_hello` to eliminate double/triple cold-start encoder reopens; switched `onFrame` filtering to live `colsMap.has(t.winId)` so `move_ws` never freezes at 0 FPS; added empty-WS blur, immediate `pendingFocusWinId` + `flushVp()` handoff on `"Move window here"`, and gated wake-up eviction timers; replaced `fanout.test.ts` with [web/test/workspace.test.ts](web/test/workspace.test.ts) (**39 tests** passing), shipping [web/dist/index.html](web/dist/index.html) at **58,874 B raw / 25,097 B gzip** and bumping [web/dist/web-v1.json](web/dist/web-v1.json) to `v1.3.0` (`protocolMajor: 1`)
+
 ## v1.2.0 (2026-12-24)
 
 ### 中文

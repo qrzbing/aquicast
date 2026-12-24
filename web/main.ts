@@ -233,7 +233,7 @@ const syncView = () => {
 const focWin = (winId: number) => {
   if (!lay._wins.has(winId)) return;
   const v = vp(), prevVis = getVisibleWinIds(lay, v).join(','), prevFid = getFocusedWinId(lay);
-  if (prevFid != null && prevFid !== winId) releaseAllKeys();
+  if (prevFid != null && prevFid !== winId) { blurIme(prevFid); releaseAllKeys(prevFid); }
   focusWindow(lay, winId, v);
   syncView();
   wc(winId, 'focus', { focused: true });
@@ -250,7 +250,8 @@ const stepScroll = (dir: number) => {
   const vis = getVisibleWinIds(lay, v), fid = getFocusedWinId(lay);
   if (vis.length && (fid == null || !vis.includes(fid))) {
     const next = dir > 0 ? vis[vis.length - 1] : vis[0];
-    releaseAllKeys();
+    if (fid != null) { blurIme(fid); releaseAllKeys(fid); }
+    else releaseAllKeys();
     focusWindow(lay, next, v);
     wc(next, 'focus', { focused: true });
   }
@@ -271,12 +272,13 @@ const isInputBlocked = () => !au.hidden || !drEl.hidden || !emEl.hidden;
 initInput(send, lay, focWin, isInputBlocked, stepFocus, stepScroll, wsEl, imeEl, mb, syncLockUi);
 if (nav.maxTouchPoints) mb.hidden = false;
 
-// Tab strip interactions: click pill to focus/scroll, click '×' to close, plain wheel scrolls columns
+// Top bar mousedown must not steal focus from #i; tab strip clicks focus/close, wheel scrolls columns
+on($('b'), 'mousedown', pd);
 on(tabsEl, 'click', (e: MouseEvent) => {
   const t = e.target as HTMLElement, p = t.closest<HTMLElement>('.tab');
   if (!p) return;
   const id: number = (p as any)._id;
-  if (t.tagName === 'A') e.stopPropagation(), wc(id, 'close');
+  if (t.tagName === 'A') e.stopPropagation(), wc(id, 'close'), focusIme();
   else focWin(id);
 });
 on(tabsEl, 'wheel', (e: WheelEvent) => {
@@ -321,10 +323,13 @@ const connect = () => {
         appList = null; appReq = false; launchMsg = ''; launchOk = null; lastVpKey = '';
         if (hasLauncher() && !lay._wins.size) reqApps();
         syncView();
+        if (lay._wins.size) focusIme();
         schedVp(50);
       } else if (msg.t === 'layout') {
-        const v = vp(), prevN = lay._wins.size, prevVis = getVisibleWinIds(lay, v).join(',');
+        const v = vp(), prevN = lay._wins.size, prevVis = getVisibleWinIds(lay, v).join(','), prevFid = getFocusedWinId(lay);
         const added = commitLayout(lay, msg, v);
+        const nextFid = getFocusedWinId(lay);
+        if (prevFid != null && prevFid !== nextFid) { blurIme(prevFid); releaseAllKeys(prevFid); }
         dec!.sync(msg.streams);
         colsMap.forEach((r, id) => { if (!lay._wins.has(id)) r.remove(), colsMap.delete(id); });
         for (const id of lay._order) {
@@ -336,14 +341,13 @@ const connect = () => {
         }
         for (const t of msg.tiles) draw(t);
         if (added.length) {
-          const fid = getFocusedWinId(lay);
-          if (fid != null && !msg.tiles.find((t) => t.winId === fid)?.focused) wc(fid, 'focus', { focused: true });
+          if (nextFid != null && !msg.tiles.find((t) => t.winId === nextFid)?.focused) wc(nextFid, 'focus', { focused: true });
           if (!drEl.hidden && launchPend) closeDrawer();
           launchPend = false;
         }
         if (!lay._wins.size && isOk() && hasLauncher() && (prevN > 0 || !appReq)) reqApps();
         syncView();
-        if (!prevN && lay._wins.size) focusIme();
+        if (lay._wins.size && (!prevN || prevFid !== nextFid)) focusIme();
         if (getVisibleWinIds(lay, vp()).join(',') !== prevVis || added.length || prevN !== lay._wins.size) schedVp(50);
       } else if (msg.t === 'win_meta') {
         applyWinMeta(lay, msg) && syncView();
@@ -410,7 +414,11 @@ const bCols = addB('1|2', () => {
   focusIme();
 }, 'Toggle 1 / 2 columns');
 const bApp = addB('+', () => (drEl.hidden ? openDrawer() : closeDrawer()), 'Apps');
-const bFull = addB('Full', () => (fs() ? D.exitFullscreen() : D.body.requestFullscreen()).catch(noop).finally(() => focusIme()));
+const bFull = addB('Full', () => {
+  const p = fs() ? D.exitFullscreen?.() : D.body.requestFullscreen?.();
+  if (p?.then) p.catch(noop).finally(() => focusIme());
+  else focusIme();
+});
 addB('Paste', pasteClipboard);
 addB('Copy', copyClipboard);
 const bIme = addB('IME', () => {

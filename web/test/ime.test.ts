@@ -59,17 +59,21 @@ function makeHarness(coarseOnly = false) {
     height = 480;
     onclick: any = null;
     focusCalls: any[] = [];
+    focusPosSnapshots: { left: string; top: string }[] = [];
     blurCalls = 0;
+    onBlurHook: (() => void) | null = null;
     constructor(tag: string) { super(); this.tagName = tag.toUpperCase(); }
     append(...els: any[]) { for (const e of els) { e.parentElement = this; this.children.push(e); } }
     getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 480 }; }
     setPointerCapture() {}
     focus(opts?: any) {
       this.focusCalls.push(opts);
+      this.focusPosSnapshots.push({ left: this.style.left, top: this.style.top });
       fakeDoc.activeElement = this;
     }
     blur() {
       this.blurCalls++;
+      this.onBlurHook?.();
       if (fakeDoc.activeElement === this) {
         fakeDoc.activeElement = null;
         this.dispatchEvent({ type: 'blur', target: this });
@@ -529,6 +533,251 @@ test('dom_input IME: focus lifecycle, positioning, Windows MS Pinyin state machi
     assert.equal(dom.isTouchInput(), true);
     h.fakeWin.dispatchEvent({ type: 'focus' });
     assert.equal(h.fakeDoc.activeElement, null);
+  } finally {
+    Object.assign(g, orig);
+  }
+});
+
+test('dom_input IME audit fixes: cross-window compWinId isolation, #m/#b mousedown, macOS non-ASCII/Dead, placeIme order & resize clamp, fbCopy pending-lock', async () => {
+  const g = globalThis as any;
+  const orig = { document: g.document, window: g.window };
+  const h = makeHarness(false);
+
+  try {
+    // Use query suffix for a fresh ESM module instance bound to this test's fakeDoc/fakeWin
+    const dom = await import('../platform/dom_input.ts?audit=1');
+    const sent: any[] = [];
+    const lay = createLayoutState();
+    const vp = { w: 1280, h: 720 };
+    applyLayout(lay, makeLayout(1, [makeTile(1, 1, true, false), makeTile(2, 1, false, false), makeTile(3, 1, false, true)]), vp);
+
+    const wsEl = new h.FakeEl('div');
+    const makeCol = (id: number) => {
+      const col = new h.FakeEl('div') as any; col._id = id;
+      const cv = new h.FakeEl('canvas') as any;
+      col.append(cv); wsEl.append(col);
+      return cv;
+    };
+    const cv1 = makeCol(1);
+    const cv2 = makeCol(2);
+    const cv3 = makeCol(3);
+    let resolvePendingLock: (() => void) | null = null;
+    cv3.requestPointerLock = () => new Promise<void>((res) => { resolvePendingLock = res; });
+
+    const imeEl = new h.FakeEl('textarea') as any;
+    const barEl = new h.FakeEl('div') as any;
+    const blocked = false;
+
+    // Mirror main.ts focWin & stepScroll focus-switch discipline
+    const focWin = (winId: number) => {
+      const prevFid = lay._focusedId;
+      if (prevFid != null && prevFid !== winId) {
+        dom.blurIme(prevFid);
+        dom.releaseAllKeys(prevFid);
+      }
+      focusWindow(lay, winId, vp);
+      dom.focusIme();
+    };
+    const stepScroll = (dir: number) => {
+      const prevFid = lay._focusedId;
+      const next = dir > 0 ? 2 : 1;
+      if (prevFid != null && prevFid !== next) {
+        dom.blurIme(prevFid);
+        dom.releaseAllKeys(prevFid);
+      }
+      focusWindow(lay, next, vp);
+      dom.focusIme();
+    };
+
+    dom.initInput(
+      (m) => sent.push(m),
+      lay,
+      focWin,
+      () => blocked,
+      () => {},
+      stepScroll,
+      wsEl as any,
+      imeEl,
+      barEl,
+      () => {},
+    );
+
+    const firePtr = (target: any, type: string, props: Record<string, any> = {}) => {
+      const ev = {
+        type, target, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1,
+        clientX: 300, clientY: 200, movementX: 0, movementY: 0, timeStamp: 50,
+        preventDefault() {},
+        ...props,
+      };
+      if (type === 'pointerdown') h.fakeDoc.dispatchEvent(ev);
+      wsEl.dispatchEvent(ev);
+    };
+    const fireKey = (type: 'keydown' | 'keyup', props: Record<string, any> = {}) => {
+      let prevented = false;
+      h.fakeWin.dispatchEvent({
+        type, key: 'a', code: 'KeyA', keyCode: 65, isComposing: false,
+        altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+        timeStamp: 100,
+        preventDefault() { prevented = true; },
+        getModifierState: () => false,
+        ...props,
+      });
+      return prevented;
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. placeIme runs BEFORE foc(id)/focusIme on canvas pointerdown, and resize re-clamps
+    // -----------------------------------------------------------------------
+    firePtr(cv1, 'pointerdown', { clientX: 980, clientY: 610 });
+    assert.equal(h.fakeDoc.activeElement, imeEl);
+    // The VERY FIRST focus call triggered inside focWin(1) already saw the updated coordinates!
+    assert.deepEqual(imeEl.focusPosSnapshots[0], { left: '980px', top: '610px' });
+
+    // Viewport shrinks -> window resize re-clamps #i inside [0, innerWidth-1] x [0, innerHeight-1]
+    h.fakeWin.innerWidth = 500;
+    h.fakeWin.innerHeight = 400;
+    h.fakeWin.dispatchEvent({ type: 'resize' });
+    assert.equal(imeEl.style.left, '499px');
+    assert.equal(imeEl.style.top, '399px');
+
+    // Further shrink without resize event -> focusIme() re-clamps before calling focus()
+    h.fakeWin.innerWidth = 320;
+    h.fakeWin.innerHeight = 240;
+    dom.focusIme();
+    assert.equal(imeEl.style.left, '319px');
+    assert.equal(imeEl.style.top, '239px');
+    assert.deepEqual(imeEl.focusPosSnapshots.at(-1), { left: '319px', top: '239px' });
+    h.fakeWin.innerWidth = 1280;
+    h.fakeWin.innerHeight = 720;
+
+    // -----------------------------------------------------------------------
+    // 2. Cross-window IME isolation: focWin, stepScroll (Alt+Wheel), layout focus change,
+    //    and async/sync compositionend after blurIme
+    // -----------------------------------------------------------------------
+    // 2a. focWin switch 1 -> 2 mid-composition + async delayed compositionend
+    sent.length = 0;
+    fireKey('keydown', { code: 'KeyA', key: 'a', keyCode: 65 });
+    imeEl.dispatchEvent({ type: 'compositionstart', data: '' });
+    imeEl.dispatchEvent({ type: 'compositionupdate', data: 'nihao' });
+    focWin(2);
+    // Async compositionend arrives AFTER window 2 is already focused!
+    imeEl.value = '你好';
+    imeEl.dispatchEvent({ type: 'compositionend', data: '你好' });
+    assert.equal(imeEl.value, '');
+    // Preedit clear AND held key release MUST go to old winId=1; ZERO messages to winId=2!
+    assert.deepEqual(sent.filter((m) => m.t === 'ime'), [
+      { t: 'ime', winId: 1, commit: '', preedit: 'nihao', cursor: 5, delBefore: 0, delAfter: 0 },
+      { t: 'ime', winId: 1, commit: '', preedit: '', cursor: 0, delBefore: 0, delAfter: 0 },
+    ]);
+    assert.deepEqual(sent.filter((m) => m.t === 'key' && !m.down), [
+      { t: 'key', winId: 1, code: 30, down: false, mods: 0, locked: -1, ts: 0 },
+    ]);
+    assert.equal(sent.some((m) => m.winId === 2), false);
+    assert.equal(h.fakeDoc.activeElement, imeEl);
+
+    // 2b. Alt+Wheel (stepScroll) mid-composition switches 2 -> 1 cleanly
+    sent.length = 0;
+    imeEl.dispatchEvent({ type: 'compositionstart', data: '' });
+    imeEl.dispatchEvent({ type: 'compositionupdate', data: 'ceshi' });
+    wsEl.dispatchEvent({ type: 'wheel', target: cv2, altKey: true, deltaX: 0, deltaY: -120, deltaMode: 0, preventDefault() {} });
+    // Delayed compositionend after scroll must be dropped
+    imeEl.dispatchEvent({ type: 'compositionend', data: '测试' });
+    assert.deepEqual(sent.filter((m) => m.t === 'ime'), [
+      { t: 'ime', winId: 2, commit: '', preedit: 'ceshi', cursor: 5, delBefore: 0, delAfter: 0 },
+      { t: 'ime', winId: 2, commit: '', preedit: '', cursor: 0, delBefore: 0, delAfter: 0 },
+    ]);
+    assert.equal(sent.some((m) => m.winId === 1), false);
+    assert.equal(lay._focusedId, 1);
+
+    // 2c. Server layout removes focused winId=1 and moves focus to winId=2 mid-composition
+    //     (even when imeEl.blur() fires synchronous compositionend AFTER layout already changed fId() to 2!)
+    sent.length = 0;
+    fireKey('keydown', { code: 'KeyB', key: 'b', keyCode: 66 });
+    imeEl.dispatchEvent({ type: 'compositionstart', data: '' });
+    imeEl.dispatchEvent({ type: 'compositionupdate', data: 'zhong' });
+    imeEl.onBlurHook = () => {
+      imeEl.value = '中';
+      imeEl.dispatchEvent({ type: 'compositionend', data: '中' });
+    };
+    const prevFid = lay._focusedId;
+    applyLayout(lay, makeLayout(2, [makeTile(2, 1, true, false), makeTile(3, 1, false, true)]), vp);
+    assert.equal(lay._focusedId, 2);
+    dom.blurIme(prevFid);
+    dom.releaseAllKeys(prevFid);
+    dom.focusIme();
+    imeEl.onBlurHook = null;
+    // Both sync compositionend commit AND key release were routed to old winId=1, ZERO leak to winId=2!
+    assert.deepEqual(sent.filter((m) => m.t === 'ime'), [
+      { t: 'ime', winId: 1, commit: '', preedit: 'zhong', cursor: 5, delBefore: 0, delAfter: 0 },
+      { t: 'ime', winId: 1, commit: '中', preedit: '', cursor: 0, delBefore: 0, delAfter: 0 },
+    ]);
+    assert.deepEqual(sent.filter((m) => m.t === 'key' && !m.down), [
+      { t: 'key', winId: 1, code: 48, down: false, mods: 0, locked: -1, ts: 0 },
+    ]);
+    assert.equal(sent.some((m) => m.winId === 2), false);
+    assert.equal(h.fakeDoc.activeElement, imeEl);
+
+    // -----------------------------------------------------------------------
+    // 3. #m modifier bar mousedown prevents focus theft from #i (and verify main.ts #b wiring)
+    // -----------------------------------------------------------------------
+    let barMouseDownPrevented = false;
+    barEl.dispatchEvent({ type: 'mousedown', target: barEl.children[0], preventDefault() { barMouseDownPrevented = true; } });
+    assert.equal(barMouseDownPrevented, true, '#m mousedown must preventDefault so #i keeps focus');
+    assert.equal(h.fakeDoc.activeElement, imeEl);
+
+    const mainSrc = fs.readFileSync(new URL('../main.ts', import.meta.url), 'utf8');
+    assert.match(mainSrc, /on\(\$\('b'\),\s*'mousedown',\s*pd\)/, '#b mousedown must call pd to prevent focus theft');
+    assert.match(mainSrc, /wc\(id,\s*'close'\),\s*focusIme\(\)/, 'tab close must preserve/restore #i focus');
+    assert.match(mainSrc, /server_hello[\s\S]*if\s*\(lay\._wins\.size\)\s*focusIme\(\)/, 're-auth server_hello must restore #i focus');
+    assert.match(mainSrc, /requestFullscreen\?\.\(\)/, 'bFull must guard missing requestFullscreen');
+
+    // -----------------------------------------------------------------------
+    // 4. macOS standalone Chinese punctuation (non-ASCII ev.key) & Dead keys
+    //    pass through when #i is focused, but still emit evdev when #i is NOT focused
+    // -----------------------------------------------------------------------
+    sent.length = 0;
+    assert.equal(h.fakeDoc.activeElement, imeEl);
+    // macOS Chinese comma: isComposing=false, keyCode=188, key='，'
+    assert.equal(fireKey('keydown', { key: '，', code: 'Comma', keyCode: 188, isComposing: false }), false);
+    imeEl.value = '，';
+    imeEl.dispatchEvent({ type: 'input', inputType: 'insertText', data: '，', isComposing: false });
+    assert.equal(fireKey('keyup', { key: '，', code: 'Comma', keyCode: 188, isComposing: false }), false);
+    // Dead key while #i is focused
+    assert.equal(fireKey('keydown', { key: 'Dead', code: 'Quote', keyCode: 222, isComposing: false }), false);
+    assert.equal(fireKey('keyup', { key: 'Dead', code: 'Quote', keyCode: 222, isComposing: false }), false);
+    assert.equal(sent.filter((m) => m.t === 'key').length, 0);
+    assert.deepEqual(sent, [{ t: 'ime', winId: 2, commit: '，', preedit: '', cursor: 0, delBefore: 0, delAfter: 0 }]);
+
+    // Ctrl+non-ASCII still sends evdev shortcut (not hijacked by text passthrough)
+    sent.length = 0;
+    assert.equal(fireKey('keydown', { key: '，', code: 'Comma', keyCode: 188, ctrlKey: true }), true);
+    assert.equal(fireKey('keyup', { key: '，', code: 'Comma', keyCode: 188, ctrlKey: true }), true);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].code, 51);
+
+    // When #i is NOT focused (e.g., Pointer Lock game), non-ASCII & Dead keys MUST emit raw evdev!
+    sent.length = 0;
+    dom.blurIme();
+    assert.equal(h.fakeDoc.activeElement, null);
+    assert.equal(fireKey('keydown', { key: '，', code: 'Comma', keyCode: 188, isComposing: false }), true);
+    assert.equal(fireKey('keyup', { key: '，', code: 'Comma', keyCode: 188, isComposing: false }), true);
+    assert.equal(fireKey('keydown', { key: 'Dead', code: 'Quote', keyCode: 222, isComposing: false }), true);
+    assert.equal(fireKey('keyup', { key: 'Dead', code: 'Quote', keyCode: 222, isComposing: false }), true);
+    assert.deepEqual(sent.map((m) => [m.code, m.down]), [
+      [51, true], [51, false],
+      [40, true], [40, false],
+    ]);
+
+    // -----------------------------------------------------------------------
+    // 5. fbCopy while Pointer Lock is pending (pendingLockWinId > 0) must not leave #i focused
+    // -----------------------------------------------------------------------
+    firePtr(cv3, 'pointerdown', { clientX: 200, clientY: 200 });
+    assert.equal(h.fakeDoc.activeElement, null);
+    dom.onRemoteClipboard({ t: 'clipboard', text: 'lock-pending-copy', seq: 9 });
+    dom.copyClipboard();
+    assert.equal(h.getLastCopiedText(), 'lock-pending-copy');
+    assert.equal(h.fakeDoc.activeElement, null, '#i must remain blurred while pointer lock is pending');
+    resolvePendingLock?.();
   } finally {
     Object.assign(g, orig);
   }

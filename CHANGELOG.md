@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to Aquicast are documented in this file.
+Entries are grouped under both Chinese and English into four categories (omitting empty sections): `新增功能 / Added`, `优化改进 / Improved`, `Bug 修复 / Fixed`, and `破坏性变更 / Breaking Changes`.
+
+## v1.1.0 (2026-12-24)
+
+### 中文
+
+#### 新增功能
+- **v1.1 Niri 横向滚动工作台、动态视口、Mode 3 离屏裁剪与远程应用启动器**（保持 `"v": 1` 与 24 字节二进制视频头零破坏向后兼容）：
+  - **Niri 滚动列工作台**：新增单列（`100%`）/ 双列（`50% / 50%`）切换（`1|2`）、顶栏窗口标签与关闭按钮、`Alt+[` / `Alt+]` 切焦、`Alt+滚轮` 横向滚动列，以及 `object-fit: contain` 等比指针坐标映射
+  - **动态视口与 Mode 3 离屏驻留**：扩展 `client_hello`（`vw`/`vh`/`dpr`）、`server_hello.features`（`viewport` / `active-set` / `launcher`）与 `viewport` 上报消息（缩放 `200 ms` / 滚动与切列 `50 ms` 去抖去重）；支持 `layout.tiles[]` 中 `streamId: 0` 离屏裁剪窗口并严格保留最后一帧 `<canvas>` 快照零闪烁
+  - **0 窗空态与白名单远程应用启动器**：新增 `app_list_req` / `app_list` / `app_launch` / `app_launch_ack`，提供 0 窗空态面板与顶栏 `+` 抽屉，支持实时搜索过滤与可用性实时推送解锁
+  - **按协议大版本隔离的清单分发**：`web/build.sh` 自动输出 [web/dist/web-v1.json](web/dist/web-v1.json)（含 `schemaVersion`、`protocolMajor`、`version`、`sha256`、`size`、`url`、`updatedAt`）供 Oronix 按需校验拉取
+- **v1.1 浏览器 Pointer Lock 与相对鼠标捕获（`"pointer-lock"`）**：
+  - 在 [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.1 与 §5.5 规范 `layout.tiles[].ptrLocked`、`win_meta.ptrLocked`、`win_ctrl` `op: "ptr_lock"`、锁定态原始 `op: "rel"` 位移、无坐标锁定鼠标按键（省略 `x`/`y`）及锁定态滚轮（`x: 0, y: 0`）
+  - 在 [web/platform/dom_input.ts](web/platform/dom_input.ts) 与 [web/main.ts](web/main.ts) 实现完整 Pointer Lock 状态机：优先请求 `requestPointerLock({ unadjustedMovement: true })` 并自动回退标准 `requestPointerLock()`（同时支持回环/HTTPS 与明文局域网 HTTP）、吞噬重锁首击成对 `pointerdown`/`pointerup`、按 `Esc`/失焦/抽屉/断连自动释放按键并通知发射端、以及顶栏 `Lock`/`Locked` 按钮与无遮挡悬浮提示条
+
+#### 优化改进
+- **文档与测试覆盖扩充**：完善中英文 `README.md` / `README_zh.md` 与中英双语 `CHANGELOG.md`；单元测试扩充至 **21 项**，打包产物保持 **34,135 B 原始 / 15,323 B gzip**（远低于 `48 KiB / 20 KiB` 硬上限）
+
+#### Bug 修复
+- **Chromium `unadjustedMovement` 延迟 `pointerlockerror` 与 `Esc` 1.25 秒冷却期误判**：在首次遇到 `NotSupportedError` 时粘性缓存 `noUnadj` 并吸收随后到达的异步 `pointerlockerror` 宏任务，避免连续重锁误累计失败；追踪 `Esc` 解锁后 2000 ms 冷却窗口，在 `SecurityError`/`WrongDocumentError` 时跳过无意义回退重试并要求连续 2 次非冷却期失败才进入 `lockDenied` 回退态
+- **锁定态多键并按丢键/卡键与不支持环境 UI 清理**：在锁定态 `pointermove` / `pointerup` 接入 5 键 `PointerEvent.buttons` 位掩码对齐（`syncLockedBtns`）并追踪 `swallowLockBtn`，根治重锁首击期间并按右键或同时松键时的丢键/粘滞；在不支持 `requestPointerLock` 的浏览器隐藏 `Lock` 按钮与提示条，进入回退态后隐藏提示条同时保留顶栏手动重试入口
+- **双列宽屏阈值、过期布局焦点保护与启动器热解锁**：对齐双列自动纵横比阈值，修复布局切换时过期 `winId` 误焦问题，并在发射端动态推送 `app_list` 时即时清除旧禁用提示
+
+### English
+
+#### Added
+- **v1.1 Niri horizontal scrolling workspace, dynamic viewport, Mode 3 culling & remote app launcher** (strictly backward-compatible on `"v": 1` with unchanged 24-byte binary video header):
+  - **Niri scrolling column workspace**: added single-column (`100%`) / dual-column (`50% / 50%`) toggle (`1|2`), top-bar window tab pills with close buttons, `Alt+[` / `Alt+]` focus stepping, `Alt+Wheel` column scrolling, and `object-fit: contain` aspect-accurate pointer mapping
+  - **Dynamic viewport & Mode 3 offscreen residency**: extended `client_hello` (`vw`/`vh`/`dpr`), `server_hello.features` (`viewport`, `active-set`, `launcher`), and added debounced/deduplicated `viewport` reporting (`200 ms` resize / `50 ms` scroll/mode); preserves last rendered `<canvas>` snapshots without flicker on offscreen culled tiles (`streamId: 0`)
+  - **0-window empty state & allowlisted remote app launcher**: added `app_list_req` / `app_list` / `app_launch` / `app_launch_ack` backing both the empty-state panel and the `+` drawer with live filtering and live availability unlock
+  - **Protocol-major-versioned web manifest**: `web/build.sh` now emits [web/dist/web-v1.json](web/dist/web-v1.json) (`schemaVersion`, `protocolMajor`, `version`, `sha256`, `size`, `url`, `updatedAt`) for Oronix's SHA-256-verified on-demand downloads
+- **v1.1 browser Pointer Lock & relative pointer capture (`"pointer-lock"`)**:
+  - Documented `layout.tiles[].ptrLocked`, `win_meta.ptrLocked`, `win_ctrl` `op: "ptr_lock"`, raw `op: "rel"` deltas, coordinate-less locked `down`/`up` buttons, and locked `wheel` (`x: 0, y: 0`) in [spec/aquicast-v1.md](spec/aquicast-v1.md) §5.1 & §5.5
+  - Implemented the browser Pointer Lock state machine in [web/platform/dom_input.ts](web/platform/dom_input.ts) and [web/main.ts](web/main.ts): `requestPointerLock({ unadjustedMovement: true })` with automatic fallback across both HTTPS/loopback and plain-HTTP LAN, recapture click-pair swallowing, clean button/key release on `Esc` / blur / drawer / disconnect, plus top-bar `Lock`/`Locked` button and non-blocking floating pill
+
+#### Improved
+- **Documentation & test coverage**: added full English/Chinese `README.md` / `README_zh.md` and bilingual `CHANGELOG.md`; expanded `node --test` coverage to **21 tests** while keeping the bundle at **34,135 B raw / 15,323 B gzip** (well under the `48 KiB / 20 KiB` budget)
+
+#### Fixed
+- **Chromium `unadjustedMovement` delayed `pointerlockerror` & 1.25 s post-`Esc` cooldown poisoning**: cached `noUnadj` on first `NotSupportedError` and absorbed the trailing async `pointerlockerror` macrotask; tracked a 2000 ms post-unlock cooldown window, skipped pointless fallback retries on `SecurityError`/`WrongDocumentError`, and required 2 consecutive non-cooldown failures before setting `lockDenied`
+- **Chorded mouse buttons while Pointer Locked & unsupported-browser UI**: reconciled all 5 mouse buttons via `PointerEvent.buttons` bitmask (`syncLockedBtns`) and tracked `swallowLockBtn` so chorded clicks across recapture or simultaneous `pointerup` never drop or stick; hid `Lock` and the floating pill when `requestPointerLock` is unavailable, and hid the pill once fallback mode is active while keeping manual top-bar retry
+- **2-column aspect threshold, stale layout focus & live launcher unlock**: aligned the 2-column viewport threshold, guarded stale focus targets across layout updates, and refreshed launcher state immediately on live `app_list` pushes
+
+## v1.0.0 (2026-12-24)
+
+### 中文
+
+#### 新增功能
+- **冻结 Aquicast v1 线协议与共享黄金测试向量**：发布 [spec/aquicast-v1.md](spec/aquicast-v1.md)（24 字节大端二进制视频帧头、14 条扁平 JSON 控制消息、0.5 px UV 内缩渲染规则、CSWSH Origin 校验、0 FPS 空闲语义与 Drop-to-Next-IDR 背压策略）及跨端共享的 [spec/vectors/vectors.json](spec/vectors/vectors.json)
+- **零依赖 WebCodecs + WebGL2 单文件客户端与 CLI 探测工具**：实现纯 TypeScript 核心模块、WebCodecs 多流解码池、0.5 px UV 内缩 WebGL2 图集渲染器、逐窗键鼠/触控/中文 IME/剪贴板桥接、`esbuild` 体积守门打包脚本 [web/build.sh](web/build.sh) 及零依赖 Python 3 WebSocket 基准工具 [tools/bench_ws.py](tools/bench_ws.py)
+- **明文 HTTP 单帧 fMP4/MSE 自动降级解码器**：内置纯 TypeScript 单帧分片 MP4 封装器与 `MseDecoderPool`（兼容 Safari/iPadOS `ManagedMediaSource` 与主流浏览器 `MediaSource`），配合非安全上下文输入守卫与 `?mse=1` 测试开关，使局域网与 USB 网络共享直连免证书可用
+
+#### Bug 修复
+- **WebCodecs 硬件偏好重配死循环与 MSE CSP 拦截**：移除冗余 `prefer-hardware` 重试循环，并在规范中补充 `media-src 'self' blob:` CSP 放行 `MediaSource` blob URL
+- **已有标签页重开串流链接不重连**：监听 `window` `hashchange` 事件，在已有标签页打开含新 `#token=` 的链接时自动剥离并重新握手连接
+
+### English
+
+#### Added
+- **Frozen Aquicast v1 wire protocol & shared golden vectors**: published [spec/aquicast-v1.md](spec/aquicast-v1.md) (24-byte big-endian video header, 14 flat JSON control messages, 0.5 px UV-inset rendering rule, CSWSH Origin checks, 0-FPS idle semantics, and Drop-to-Next-IDR backpressure) alongside shared [spec/vectors/vectors.json](spec/vectors/vectors.json)
+- **Zero-dependency WebCodecs + WebGL2 single-file client & CLI benchmark**: implemented pure-TS core modules, WebCodecs decoder pool, 0.5 px UV-inset WebGL2 atlas renderer, per-window mouse/touch/keyboard/IME/clipboard input bridge, size-budgeted `esbuild` bundler [web/build.sh](web/build.sh), and stdlib-only Python 3 benchmark CLI [tools/bench_ws.py](tools/bench_ws.py)
+- **Plain-HTTP single-frame fMP4/MSE fallback decoder**: added a built-in pure-TS fMP4 muxer and `MseDecoderPool` (`ManagedMediaSource` / `MediaSource`) with HTTP-safe input guards and `?mse=1` testing override for zero-TLS LAN and USB tethering sessions
+
+#### Fixed
+- **WebCodecs `prefer-hardware` loop & MSE CSP**: dropped the redundant `prefer-hardware` retry loop and added `media-src 'self' blob:` to the CSP header specification for MSE blob URLs
+- **Reopening cast URL in an existing browser tab**: handled `window` `hashchange` to strip the new `#token=` fragment and reconnect automatically
